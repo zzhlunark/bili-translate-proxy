@@ -606,28 +606,58 @@ WantedBy=default.target
         print(f"(systemctl enable skipped: {e})")
 
 
+class ProcessListError(RuntimeError):
+    """The OS process list could not be read. Deliberately distinct from "no
+    matching process": a failed lookup must never pass for "not running"."""
+
+
 def _our_processes():
     """Return [(pid, kind)] for THIS project's watchdog/serve processes only.
 
     Matching is anchored on this script's directory so unrelated Python
     programs are never touched (unlike a blanket taskkill of python.exe).
+
+    Raises ProcessListError if the process list cannot be read.
     """
     found = []
     here = HERE.lower()
     me = os.getpid()
     if sys.platform.startswith("win"):
-        ps = ("Get-CimInstance Win32_Process | "
+        # PowerShell encodes a redirected stdout with [Console]::OutputEncoding,
+        # i.e. the ANSI code page (GBK on Chinese Windows) -- not UTF-8 -- while
+        # ``text=True`` without ``encoding=`` decodes with the locale's
+        # preferred encoding, which is UTF-8 as soon as Python runs in UTF-8
+        # mode (PYTHONUTF8=1). One non-ASCII command line anywhere in the list
+        # then raised UnicodeDecodeError on the reader thread, stdout came back
+        # as None, and stop() silently saw "no processes". So pin PowerShell to
+        # UTF-8, decode as UTF-8, and never let a bad byte kill the reader.
+        ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+              "Get-CimInstance Win32_Process | "
               "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
         try:
-            raw = subprocess.run(
+            r = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                capture_output=True, text=True, timeout=60).stdout.strip()
-            items = json.loads(raw) if raw else []
-        except Exception:
-            items = []
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=60)
+        except Exception as e:  # noqa: BLE001
+            raise ProcessListError(f"could not run PowerShell: {e}")
+        # The query always lists at least PowerShell itself, so an empty stdout
+        # means it failed; PowerShell says why on stderr.
+        raw = r.stdout.strip().lstrip("\ufeff")  # tolerate a UTF-8 BOM
+        if not raw:
+            why = r.stderr.strip().splitlines()
+            raise ProcessListError(
+                f"PowerShell printed no process list (exit code {r.returncode})"
+                + (f": {why[0][:200]}" if why else ""))
+        try:
+            items = json.loads(raw)
+        except ValueError as e:
+            raise ProcessListError(f"unexpected PowerShell output ({e}): {raw[:120]!r}")
         if isinstance(items, dict):
             items = [items]
-        for it in items or []:
+        if not isinstance(items, list):
+            raise ProcessListError(f"unexpected PowerShell output: {raw[:120]!r}")
+        for it in items:
             try:
                 pid = int(it.get("ProcessId"))
             except (TypeError, ValueError):
@@ -645,8 +675,8 @@ def _our_processes():
             try:
                 out = subprocess.run(["pgrep", "-f", pattern],
                                      capture_output=True, text=True, timeout=10).stdout
-            except Exception:
-                continue
+            except Exception as e:  # noqa: BLE001
+                raise ProcessListError(f"could not run pgrep: {e}")
             for line in out.split():
                 try:
                     pid = int(line)
@@ -681,11 +711,23 @@ def stop_processes(quiet=False):
     return signalled
 
 
+def _report_unreadable_process_list(exc):
+    """Tell the user nothing was stopped, and why (shared by stop/uninstall)."""
+    print("ERROR: could not read the process list, so nothing was stopped.")
+    print(f"  ({exc})")
+    print("  The proxy may still be running: end the watchdog.py / proxy.py")
+    print("  processes by hand (Task Manager), then run this again.")
+
+
 def run_stop(args):
     """Official stop: terminate the watchdog + proxy worker of this install."""
     if port_is_listening("127.0.0.1", args.port, timeout=0.5):
         print(f"Proxy is running on port {args.port}; shutting it down...")
-    n = stop_processes()
+    try:
+        n = stop_processes()
+    except ProcessListError as e:
+        _report_unreadable_process_list(e)
+        return 1
     if n:
         print(f"Stopped {n} process(es).")
     else:
@@ -904,7 +946,11 @@ def main():
         install_autostart(args)
     elif cmd == "uninstall":
         rc = uninstall_autostart(args)
-        stop_processes()
+        try:
+            stop_processes()
+        except ProcessListError as e:
+            _report_unreadable_process_list(e)
+            rc = 1
         sys.exit(rc)
     elif cmd == "setup":
         sys.exit(run_setup(args))
