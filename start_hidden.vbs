@@ -6,7 +6,7 @@
 '  is what gets registered for autostart.
 ' ============================================================
 Option Explicit
-Dim WshShell, fso, scriptDir, py, logOut, logErr, cmd
+Dim WshShell, fso, scriptDir, py, logOut, logErr, cmd, nativeExe
 Set WshShell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
@@ -14,11 +14,20 @@ scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 py = "py"          ' Windows Python launcher (resolves any installed python)
 If WshShell.Run("cmd /c where py >nul 2>&1", 0, True) <> 0 Then py = "python"
 
+nativeExe = scriptDir & "\index-translate-proxy.exe"
+If Not fso.FileExists(nativeExe) Then nativeExe = scriptDir & "\target\release\index-translate-proxy.exe"
+If Not fso.FileExists(nativeExe) Then nativeExe = scriptDir & "\target\debug\index-translate-proxy.exe"
 logOut = scriptDir & "\proxy.out.log"
 logErr = scriptDir & "\proxy.err.log"
 
-' Run via cmd /c so stdout/stderr redirect to files. Window style 0 = hidden.
-cmd = "%COMSPEC% /c """"" & py & """ """ & scriptDir & "\watchdog.py"" > """ & logOut & """ 2> """ & logErr & """"
+' Prefer the packaged native program, then fall back to the legacy Python watchdog.
+If fso.FileExists(nativeExe) Then
+  cmd = "%COMSPEC% /c """"" & nativeExe & """ serve > """ & logOut & """ 2> """ & logErr & """"
+Else
+  py = "py"
+  If WshShell.Run("cmd /c where py >nul 2>&1", 0, True) <> 0 Then py = "python"
+  cmd = "%COMSPEC% /c """"" & py & """ """ & scriptDir & "\watchdog.py"" > """ & logOut & """ 2> """ & logErr & """"
+End If
 
 WshShell.Run cmd, 0, False
 Set WshShell = Nothing

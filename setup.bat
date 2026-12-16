@@ -10,11 +10,23 @@ SETLOCAL
 SET SCRIPT_DIR=%~dp0
 CD /D "%SCRIPT_DIR%"
 
+SET "NATIVEEXE=%SCRIPT_DIR%index-translate-proxy.exe"
+IF NOT EXIST "%NATIVEEXE%" SET "NATIVEEXE=%SCRIPT_DIR%target\release\index-translate-proxy.exe"
+IF NOT EXIST "%NATIVEEXE%" SET "NATIVEEXE=%SCRIPT_DIR%target\debug\index-translate-proxy.exe"
+IF EXIST "%NATIVEEXE%" GOTO NATIVE
+GOTO PYTHON
+
+:NATIVE
+SET RUNNER="%NATIVEEXE%"
+GOTO MENU
+
+:PYTHON
 SET PYEXE=py
 %PYEXE% --version >nul 2>&1
 IF ERRORLEVEL 1 SET PYEXE=python
 %PYEXE% --version >nul 2>&1
 IF ERRORLEVEL 1 GOTO NOPYTHON
+SET "RUNNER=%PYEXE% proxy.py"
 
 :MENU
 echo ============================================================
@@ -42,19 +54,19 @@ GOTO MENU
 echo.
 echo Starting setup wizard...
 echo.
-%PYEXE% proxy.py setup %*
+%RUNNER% setup %*
 echo.
 GOTO ASK_AGAIN
 
 :DO_STOP
 echo.
-%PYEXE% proxy.py stop
+%RUNNER% stop
 echo.
 GOTO ASK_AGAIN
 
 :DO_UNINSTALL
 echo.
-%PYEXE% proxy.py uninstall
+%RUNNER% uninstall
 echo.
 echo The proxy is now OFF and will not start on next login.
 echo.

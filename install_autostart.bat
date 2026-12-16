@@ -9,11 +9,23 @@ SETLOCAL
 SET SCRIPT_DIR=%~dp0
 CD /D "%SCRIPT_DIR%"
 
+SET "NATIVEEXE=%SCRIPT_DIR%index-translate-proxy.exe"
+IF NOT EXIST "%NATIVEEXE%" SET "NATIVEEXE=%SCRIPT_DIR%target\release\index-translate-proxy.exe"
+IF NOT EXIST "%NATIVEEXE%" SET "NATIVEEXE=%SCRIPT_DIR%target\debug\index-translate-proxy.exe"
+IF EXIST "%NATIVEEXE%" GOTO NATIVE
+
 SET PYEXE=py
 %PYEXE% --version >nul 2>&1
 IF ERRORLEVEL 1 SET PYEXE=python
 
 %PYEXE% proxy.py install
+ECHO Done. You can close this window.
+ENDLOCAL
+pause
+GOTO :EOF
+
+:NATIVE
+"%NATIVEEXE%" install %*
 ECHO Done. You can close this window.
 ENDLOCAL
 pause

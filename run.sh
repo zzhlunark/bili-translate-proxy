@@ -5,6 +5,16 @@
 set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
+NATIVE="$DIR/index-translate-proxy"
+if [ -x "$NATIVE" ]; then
+  exec "$NATIVE" "$@"
+fi
+if [ -x "$DIR/target/release/index-translate-proxy" ]; then
+  exec "$DIR/target/release/index-translate-proxy" "$@"
+fi
+if [ -x "$DIR/target/debug/index-translate-proxy" ]; then
+  exec "$DIR/target/debug/index-translate-proxy" "$@"
+fi
 PY="${PYTHON:-python3}"
 if ! command -v "$PY" >/dev/null 2>&1; then PY="python"; fi
 if ! command -v "$PY" >/dev/null 2>&1; then

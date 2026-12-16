@@ -931,6 +931,17 @@ def build_parser():
 
 
 def main():
+    if os.environ.get("INDEX_TRANSLATE_ENGINE", "native").lower() != "legacy":
+        executable_name = "index-translate-proxy.exe" if sys.platform.startswith("win") else "index-translate-proxy"
+        candidates = (
+            os.path.join(HERE, executable_name),
+            os.path.join(HERE, "target", "release", executable_name),
+            os.path.join(HERE, "target", "debug", executable_name),
+        )
+        for executable in candidates:
+            if os.path.isfile(executable):
+                os.execv(executable, [executable] + sys.argv[1:])
+
     ap = build_parser()
     args = ap.parse_args()
     cmd = args.cmd or "serve"
