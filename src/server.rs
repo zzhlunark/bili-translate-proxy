@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, MAX_MODELS};
 use crate::upstream::{copy_response_headers, Upstream};
-use axum::body::{to_bytes, Body, Bytes};
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
@@ -12,11 +12,88 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::io::{self, Write};
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
+
+struct BufferBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl BufferBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn reservation(self: &Arc<Self>) -> BufferReservation {
+        BufferReservation {
+            budget: self.clone(),
+            bytes: 0,
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|total| *total <= self.limit) else {
+                return false;
+            };
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+}
+
+struct BufferReservation {
+    budget: Arc<BufferBudget>,
+    bytes: usize,
+}
+
+impl BufferReservation {
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn try_grow_to(&mut self, bytes: usize) -> bool {
+        let additional = bytes.saturating_sub(self.bytes);
+        if additional == 0 {
+            return true;
+        }
+        if !self.budget.reserve(additional) {
+            return false;
+        }
+        self.bytes = bytes;
+        true
+    }
+
+    fn shrink_to(&mut self, bytes: usize) {
+        let next_bytes = self.bytes.min(bytes);
+        self.budget
+            .used
+            .fetch_sub(self.bytes - next_bytes, Ordering::AcqRel);
+        self.bytes = next_bytes;
+    }
+}
+
+impl Drop for BufferReservation {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 const CORS_ORIGIN: HeaderName = HeaderName::from_static("access-control-allow-origin");
 const CORS_METHODS: HeaderName = HeaderName::from_static("access-control-allow-methods");
@@ -27,6 +104,8 @@ struct AppState {
     config: Arc<AppConfig>,
     upstream: Upstream,
     inflight: Arc<Semaphore>,
+    aggregate_slots: Arc<Semaphore>,
+    aggregate_budget: Arc<BufferBudget>,
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
@@ -35,6 +114,8 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let upstream = Upstream::new(config.clone())?;
     let state = AppState {
         inflight: Arc::new(Semaphore::new(config.max_inflight)),
+        aggregate_slots: Arc::new(Semaphore::new(config.max_aggregate_requests)),
+        aggregate_budget: Arc::new(BufferBudget::new(config.max_buffer_memory_bytes)),
         config: config.clone(),
         upstream,
     };
@@ -196,9 +277,13 @@ async fn handle_post(
         .query()
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
-    let body_bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        to_bytes(body, state.config.max_request_bytes),
+    let (body_bytes, mut request_reservation) = match tokio::time::timeout(
+        Duration::from_secs(30),
+        read_request_body(
+            body,
+            state.config.max_request_bytes,
+            state.aggregate_budget.clone(),
+        ),
     )
     .await
     {
@@ -209,18 +294,18 @@ async fn handle_post(
             ));
         }
         Ok(Ok(body)) => body,
-        Ok(Err(error)) => {
-            let too_large = error
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("length limit");
-            let status = if too_large {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
+        Ok(Err(RequestBodyError::TooLarge)) => {
             return add_cors(error_response(
-                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds configured limit",
+            ));
+        }
+        Ok(Err(RequestBodyError::Budget)) => {
+            return add_cors(retry_later("proxy buffer memory budget is full"));
+        }
+        Ok(Err(RequestBodyError::Body(error))) => {
+            return add_cors(error_response(
+                StatusCode::BAD_REQUEST,
                 &format!("could not read request body: {error}"),
             ));
         }
@@ -228,6 +313,15 @@ async fn handle_post(
     let mut payload = if body_bytes.is_empty() {
         json!({})
     } else {
+        let node_estimate = json_node_estimate(&body_bytes).saturating_mul(96);
+        if !request_reservation.try_grow_to(
+            body_bytes
+                .len()
+                .saturating_mul(6)
+                .saturating_add(node_estimate),
+        ) {
+            return add_cors(retry_later("proxy buffer memory budget is full"));
+        }
         match serde_json::from_slice::<Value>(&body_bytes) {
             Ok(value) if value.is_object() => value,
             Ok(_) => {
@@ -244,6 +338,7 @@ async fn handle_post(
             }
         }
     };
+    drop(body_bytes);
 
     if route == "/responses" || route == "/completions" {
         normalize_legacy_input(&mut payload);
@@ -278,6 +373,16 @@ async fn handle_post(
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let aggregate_permit = if route == "/chat/completions" && !wants_stream {
+        match state.aggregate_slots.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return add_cors(retry_later("proxy is at its aggregation concurrency limit"))
+            }
+        }
+    } else {
+        None
+    };
     if route == "/chat/completions" {
         if payload.get("messages").is_none() {
             normalize_legacy_input(&mut payload);
@@ -311,9 +416,16 @@ async fn handle_post(
             return add_cors(error_response(StatusCode::BAD_GATEWAY, &error.to_string()));
         }
     };
+    drop(request_reservation);
 
     if !upstream_response.status().is_success() {
-        return forward_error(upstream_response, state.upstream.response_limit()).await;
+        drop(aggregate_permit);
+        return forward_error(
+            upstream_response,
+            state.upstream.response_limit(),
+            state.aggregate_budget.clone(),
+        )
+        .await;
     }
     if route == "/chat/completions" && wants_stream {
         return forward_stream(
@@ -324,7 +436,12 @@ async fn handle_post(
         );
     }
     if route == "/chat/completions" {
-        return aggregate_chat_stream(upstream_response, &state).await;
+        return aggregate_chat_stream(
+            upstream_response,
+            &state,
+            aggregate_permit.expect("non-stream response holds aggregation permit"),
+        )
+        .await;
     }
     forward_body(
         upstream_response,
@@ -406,14 +523,73 @@ fn value_to_text(value: &Value) -> Option<String> {
     })
 }
 
-async fn forward_error(upstream_response: reqwest::Response, limit: usize) -> Response<Body> {
+fn json_node_estimate(bytes: &[u8]) -> usize {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut nodes = 1usize;
+    for byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+        } else if *byte == b'"' {
+            in_string = true;
+        } else if matches!(*byte, b'[' | b'{' | b',') {
+            nodes = nodes.saturating_add(1);
+        }
+    }
+    nodes
+}
+
+enum RequestBodyError {
+    TooLarge,
+    Budget,
+    Body(String),
+}
+
+async fn read_request_body(
+    body: Body,
+    limit: usize,
+    budget: Arc<BufferBudget>,
+) -> Result<(Bytes, BufferReservation), RequestBodyError> {
+    let mut stream = body.into_data_stream();
+    let mut output = Vec::new();
+    let mut reservation = budget.reservation();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| RequestBodyError::Body(error.to_string()))?;
+        let next_len = output.len().saturating_add(chunk.len());
+        if next_len > limit {
+            return Err(RequestBodyError::TooLarge);
+        }
+        if !reservation.try_grow_to(next_len.saturating_mul(4)) {
+            return Err(RequestBodyError::Budget);
+        }
+        output.extend_from_slice(&chunk);
+    }
+    Ok((Bytes::from(output), reservation))
+}
+
+async fn forward_error(
+    upstream_response: reqwest::Response,
+    limit: usize,
+    budget: Arc<BufferBudget>,
+) -> Response<Body> {
     let status = upstream_response.status();
     let headers = upstream_response.headers().clone();
-    let bytes = match bounded_bytes(upstream_response, limit).await {
-        Ok(bytes) => bytes,
-        Err(error) => return add_cors(error_response(StatusCode::BAD_GATEWAY, &error)),
+    let (bytes, reservation) = match bounded_bytes(upstream_response, limit, budget).await {
+        Ok(result) => result,
+        Err(BufferedBodyError::Budget) => {
+            return add_cors(retry_later("proxy response buffer budget is full"))
+        }
+        Err(BufferedBodyError::Upstream(error)) => {
+            return add_cors(error_response(StatusCode::BAD_GATEWAY, &error))
+        }
     };
-    let mut output = response(status, Body::from(bytes));
+    let mut output = response(status, buffered_body(bytes, reservation));
     copy_response_headers(&headers, output.headers_mut());
     add_cors(output)
 }
@@ -476,17 +652,34 @@ fn forward_body(
     add_cors(output)
 }
 
-async fn bounded_bytes(response: reqwest::Response, limit: usize) -> Result<Bytes, String> {
+async fn bounded_bytes(
+    response: reqwest::Response,
+    limit: usize,
+    budget: Arc<BufferBudget>,
+) -> Result<(Bytes, BufferReservation), BufferedBodyError> {
     let mut stream = response.bytes_stream();
     let mut output = Vec::new();
+    let mut reservation = budget.reservation();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(|error| BufferedBodyError::Upstream(error.to_string()))?;
         if output.len().saturating_add(chunk.len()) > limit {
-            return Err(format!("upstream response exceeded {limit} bytes"));
+            return Err(BufferedBodyError::Upstream(format!(
+                "upstream response exceeded {limit} bytes"
+            )));
+        }
+        let next_len = output.len().saturating_add(chunk.len());
+        let reserved_bytes = next_len.saturating_mul(4);
+        if !reservation.try_grow_to(reserved_bytes) {
+            return Err(BufferedBodyError::Budget);
         }
         output.extend_from_slice(&chunk);
     }
-    Ok(Bytes::from(output))
+    Ok((Bytes::from(output), reservation))
+}
+
+enum BufferedBodyError {
+    Budget,
+    Upstream(String),
 }
 
 fn forward_stream(
@@ -556,12 +749,15 @@ fn forward_stream(
 async fn aggregate_chat_stream(
     upstream_response: reqwest::Response,
     state: &AppState,
+    aggregate_permit: OwnedSemaphorePermit,
 ) -> Response<Body> {
     let status = upstream_response.status();
     let mut stream = upstream_response.bytes_stream();
     let mut parser = SseParser::default();
     let mut accumulator = ChatAccumulator::default();
     let mut received_bytes = 0usize;
+    let mut reservation = state.aggregate_budget.reservation();
+    let mut estimated_json_nodes = 0usize;
     'read: loop {
         let item =
             match tokio::time::timeout(state.upstream.stream_idle_timeout(), stream.next()).await {
@@ -587,7 +783,20 @@ async fn aggregate_chat_stream(
                 "upstream response exceeded configured limit",
             ));
         }
+        if !reservation.try_grow_to(received_bytes.saturating_mul(4)) {
+            return add_cors(retry_later("proxy aggregate memory budget is full"));
+        }
         for event in parser.push(&bytes) {
+            if event != "[DONE]" {
+                estimated_json_nodes =
+                    estimated_json_nodes.saturating_add(json_node_estimate(event.as_bytes()));
+                let estimated_buffers = received_bytes
+                    .saturating_mul(6)
+                    .saturating_add(estimated_json_nodes.saturating_mul(96));
+                if !reservation.try_grow_to(estimated_buffers) {
+                    return add_cors(retry_later("proxy aggregate memory budget is full"));
+                }
+            }
             match accumulator.add_event(&event) {
                 Ok(true) => break 'read,
                 Ok(false) => {}
@@ -596,6 +805,16 @@ async fn aggregate_chat_stream(
         }
     }
     for event in parser.finish() {
+        if event != "[DONE]" {
+            estimated_json_nodes =
+                estimated_json_nodes.saturating_add(json_node_estimate(event.as_bytes()));
+            let estimated_buffers = received_bytes
+                .saturating_mul(6)
+                .saturating_add(estimated_json_nodes.saturating_mul(96));
+            if !reservation.try_grow_to(estimated_buffers) {
+                return add_cors(retry_later("proxy aggregate memory budget is full"));
+            }
+        }
         match accumulator.add_event(&event) {
             Ok(true) => break,
             Ok(false) => {}
@@ -606,17 +825,23 @@ async fn aggregate_chat_stream(
         return add_cors(error_response(StatusCode::BAD_GATEWAY, &error));
     }
     let output = accumulator.into_value();
-    let bytes = match serde_json::to_vec(&output) {
-        Ok(bytes) if bytes.len() <= state.config.max_response_bytes => bytes,
-        Ok(_) => {
-            return add_cors(error_response(
-                StatusCode::BAD_GATEWAY,
-                "aggregated response exceeded configured limit",
-            ))
+    let mut writer = BudgetedJsonWriter::new(reservation, state.config.max_response_bytes);
+    if let Err(error) = serde_json::to_writer(&mut writer, &output) {
+        if writer.budget_exhausted {
+            return add_cors(retry_later("proxy aggregate memory budget is full"));
         }
-        Err(error) => return add_cors(error_response(StatusCode::BAD_GATEWAY, &error.to_string())),
-    };
-    let mut output = response(status, Body::from(bytes));
+        let message = if error.is_io() {
+            "aggregated response exceeded configured limit".to_owned()
+        } else {
+            error.to_string()
+        };
+        return add_cors(error_response(StatusCode::BAD_GATEWAY, &message));
+    }
+    let (bytes, reservation) = writer.into_parts();
+    let mut output = response(
+        status,
+        buffered_body_with_permit(bytes, reservation, aggregate_permit),
+    );
     output.headers_mut().insert(
         CONTENT_TYPE_HEADER,
         HeaderValue::from_static("application/json"),
@@ -650,17 +875,28 @@ impl SseParser {
     }
 
     fn consume_lines(&mut self, final_chunk: bool) {
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
+        let mut consumed = 0usize;
+        while let Some(offset) = self.buffer[consumed..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            let line_end = consumed + offset;
+            let content_end = if line_end > consumed && self.buffer[line_end - 1] == b'\r' {
+                line_end - 1
+            } else {
+                line_end
+            };
+            let line = self.buffer[consumed..content_end].to_vec();
             self.consume_line(&line);
+            consumed = line_end + 1;
         }
-        if final_chunk && !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
+        if final_chunk && consumed < self.buffer.len() {
+            let line = self.buffer[consumed..].to_vec();
             self.consume_line(&line);
+            consumed = self.buffer.len();
+        }
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
         }
     }
 
@@ -735,12 +971,13 @@ impl ChatAccumulator {
                 self.created = Some(created.clone());
             }
         }
-        if self.system_fingerprint.is_none() {
-            if let Some(fingerprint) = value.get("system_fingerprint") {
-                self.system_fingerprint = Some(fingerprint.clone());
-            }
+        if let Some(fingerprint) = value
+            .get("system_fingerprint")
+            .filter(|value| !value.is_null())
+        {
+            self.system_fingerprint = Some(fingerprint.clone());
         }
-        if let Some(usage) = value.get("usage") {
+        if let Some(usage) = value.get("usage").filter(|value| !value.is_null()) {
             self.usage = Some(usage.clone());
         }
         if let Some(choices) = value.get("choices").and_then(Value::as_array) {
@@ -749,7 +986,7 @@ impl ChatAccumulator {
                 let target = self.choices.entry(index).or_default();
                 if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
                     for (key, value) in delta {
-                        merge_delta_field(&mut target.fields, key, value);
+                        merge_delta_field(&mut target.fields, key, value)?;
                     }
                 }
                 if let Some(reason) = choice.get("finish_reason").filter(|value| !value.is_null()) {
@@ -767,6 +1004,16 @@ impl ChatAccumulator {
             .map(|(index, mut choice)| {
                 if !choice.fields.contains_key("role") {
                     choice.fields.insert("role".to_owned(), json!("assistant"));
+                }
+                if let Some(Value::Array(tool_calls)) = choice.fields.get_mut("tool_calls") {
+                    tool_calls.sort_by_key(|tool_call| {
+                        tool_call.get("index").and_then(Value::as_u64).unwrap_or(0)
+                    });
+                    for tool_call in tool_calls {
+                        if let Some(tool_call) = tool_call.as_object_mut() {
+                            tool_call.remove("index");
+                        }
+                    }
                 }
                 let mut object = Map::new();
                 object.insert("index".to_owned(), json!(index));
@@ -796,15 +1043,136 @@ impl ChatAccumulator {
     }
 }
 
-fn merge_delta_field(fields: &mut Map<String, Value>, key: &str, incoming: &Value) {
+fn retry_later(message: &str) -> Response<Body> {
+    let mut response = error_response(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert("retry-after", HeaderValue::from_static("1"));
+    response
+}
+
+fn buffered_body(bytes: Bytes, reservation: BufferReservation) -> Body {
+    let stream = futures_util::stream::unfold(
+        (Some(bytes), Some(reservation)),
+        |(bytes, reservation)| async move {
+            bytes.map(|bytes| (Ok::<Bytes, Infallible>(bytes), (None, reservation)))
+        },
+    );
+    Body::from_stream(stream)
+}
+
+fn buffered_body_with_permit(
+    bytes: Vec<u8>,
+    reservation: BufferReservation,
+    aggregate_permit: OwnedSemaphorePermit,
+) -> Body {
+    let stream = futures_util::stream::unfold(
+        (
+            Some(Bytes::from(bytes)),
+            Some((reservation, aggregate_permit)),
+        ),
+        |(bytes, resources)| async move {
+            bytes.map(|bytes| (Ok::<Bytes, Infallible>(bytes), (None, resources)))
+        },
+    );
+    Body::from_stream(stream)
+}
+
+struct BudgetedJsonWriter {
+    bytes: Vec<u8>,
+    reservation: BufferReservation,
+    base_reserved_bytes: usize,
+    max_bytes: usize,
+    budget_exhausted: bool,
+}
+
+impl BudgetedJsonWriter {
+    fn new(reservation: BufferReservation, max_bytes: usize) -> Self {
+        let base_reserved_bytes = reservation.bytes();
+        Self {
+            bytes: Vec::new(),
+            reservation,
+            base_reserved_bytes,
+            max_bytes,
+            budget_exhausted: false,
+        }
+    }
+
+    fn into_parts(self) -> (Vec<u8>, BufferReservation) {
+        let mut reservation = self.reservation;
+        reservation.shrink_to(
+            self.base_reserved_bytes
+                .saturating_add(self.bytes.capacity()),
+        );
+        (self.bytes, reservation)
+    }
+}
+
+impl Write for BudgetedJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let next_length = self.bytes.len().saturating_add(bytes.len());
+        if next_length > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "aggregated response exceeded configured limit",
+            ));
+        }
+        if next_length > self.bytes.capacity() {
+            let next_capacity = next_length
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.max_bytes);
+            let accounted_capacity = next_capacity.saturating_mul(2);
+            if !self
+                .reservation
+                .try_grow_to(self.base_reserved_bytes.saturating_add(accounted_capacity))
+            {
+                self.budget_exhausted = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "proxy aggregate memory budget is full",
+                ));
+            }
+            if let Err(error) = self
+                .bytes
+                .try_reserve_exact(next_capacity.saturating_sub(self.bytes.len()))
+            {
+                self.budget_exhausted = true;
+                return Err(io::Error::new(io::ErrorKind::OutOfMemory, error));
+            }
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn merge_delta_field(
+    fields: &mut Map<String, Value>,
+    key: &str,
+    incoming: &Value,
+) -> Result<(), String> {
+    if key == "tool_calls" {
+        if incoming.is_null() {
+            return Ok(());
+        }
+        let fragments = incoming
+            .as_array()
+            .ok_or_else(|| "upstream tool_calls must be an array".to_owned())?;
+        let target = fields.entry(key).or_insert_with(|| json!([]));
+        let target = target
+            .as_array_mut()
+            .ok_or_else(|| "upstream tool_calls must be an array".to_owned())?;
+        merge_tool_calls(target, fragments)?;
+        return Ok(());
+    }
     match (fields.get_mut(key), incoming) {
         (Some(Value::String(existing)), Value::String(fragment))
             if key == "content" || key == "refusal" =>
         {
             existing.push_str(fragment)
-        }
-        (Some(Value::Array(existing)), Value::Array(fragments)) if key == "tool_calls" => {
-            merge_tool_calls(existing, fragments)
         }
         (None, value) => {
             fields.insert(key.to_owned(), value.clone());
@@ -816,22 +1184,40 @@ fn merge_delta_field(fields: &mut Map<String, Value>, key: &str, incoming: &Valu
             fields.insert(key.to_owned(), value.clone());
         }
     }
+    Ok(())
 }
 
-fn merge_tool_calls(target: &mut Vec<Value>, fragments: &[Value]) {
+fn merge_tool_calls(target: &mut Vec<Value>, fragments: &[Value]) -> Result<(), String> {
     for fragment in fragments {
+        let object = fragment
+            .as_object()
+            .ok_or_else(|| "upstream tool-call fragment must be an object".to_owned())?;
         let index = fragment
             .get("index")
-            .and_then(Value::as_u64)
-            .unwrap_or(target.len() as u64) as usize;
-        while target.len() <= index {
-            target.push(json!({}));
-        }
-        let destination = target[index].as_object_mut().expect("tool-call object");
-        if let Some(object) = fragment.as_object() {
-            merge_object(destination, object);
+            .ok_or_else(|| "upstream tool-call fragment is missing index".to_owned())?
+            .as_u64()
+            .ok_or_else(|| "upstream tool-call index must be a nonnegative integer".to_owned())?;
+        let position = match target
+            .iter()
+            .position(|call| call.get("index").and_then(Value::as_u64) == Some(index))
+        {
+            Some(position) => position,
+            None => {
+                target.push(json!({"index": index}));
+                target.len() - 1
+            }
+        };
+        let destination = target[position]
+            .as_object_mut()
+            .ok_or_else(|| "upstream tool-call fragment must be an object".to_owned())?;
+        merge_object(destination, object);
+        if let Some(function) = destination.get("function") {
+            if !function.is_object() {
+                return Err("upstream tool-call function must be an object".to_owned());
+            }
         }
     }
+    Ok(())
 }
 
 fn merge_object(target: &mut Map<String, Value>, incoming: &Map<String, Value>) {
@@ -919,8 +1305,10 @@ fn unix_time() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatAccumulator, SseParser};
-    use serde_json::json;
+    use super::{json_node_estimate, BudgetedJsonWriter, BufferBudget, ChatAccumulator, SseParser};
+    use serde_json::{json, Value};
+    use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn sse_parser_accepts_every_byte_boundary() {
@@ -949,5 +1337,158 @@ mod tests {
         assert_eq!(result["choices"][0]["message"]["content"], json!("你好"));
         assert_eq!(result["created"], json!(42));
         assert_eq!(result["usage"]["total_tokens"], json!(2));
+    }
+
+    #[test]
+    fn chat_accumulator_uses_last_non_null_system_fingerprint() {
+        let mut accumulator = ChatAccumulator::default();
+        accumulator
+            .add_event(r#"{"system_fingerprint":"first"}"#)
+            .unwrap();
+        accumulator
+            .add_event(r#"{"system_fingerprint":null}"#)
+            .unwrap();
+        accumulator
+            .add_event(r#"{"system_fingerprint":"last"}"#)
+            .unwrap();
+        assert_eq!(
+            accumulator.into_value()["system_fingerprint"],
+            json!("last")
+        );
+    }
+
+    #[test]
+    fn tool_call_fragments_support_sparse_indices_without_padding() {
+        let mut accumulator = ChatAccumulator::default();
+        let first = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 7,
+                        "id": "call-7",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": "{\"q\":\""
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        accumulator.add_event(&first).unwrap();
+        accumulator
+            .add_event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":7,"function":{"arguments":"rust"}}]}}]}"#,
+            )
+            .unwrap();
+        let result = accumulator.into_value();
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"q\":\"rust")
+        );
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"][0]["index"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn tool_calls_accept_large_sparse_indices_without_padding() {
+        let mut accumulator = ChatAccumulator::default();
+        accumulator
+            .add_event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":4294967296,"function":{"arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap();
+        let result = accumulator.into_value();
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            json!("{}")
+        );
+    }
+
+    #[test]
+    fn tool_call_fragments_require_indices() {
+        let mut accumulator = ChatAccumulator::default();
+        let error = accumulator
+            .add_event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap_err();
+        assert!(error.contains("missing index"));
+    }
+
+    #[test]
+    fn budgeted_json_writer_reserves_before_allocating_output() {
+        let budget = Arc::new(BufferBudget::new(100));
+        let mut writer = BudgetedJsonWriter::new(budget.reservation(), 64);
+        writer
+            .write_all(b"0123456789abcdef0123456789abcdef")
+            .unwrap();
+        assert!(writer.write_all(&[b'x'; 30]).is_err());
+        assert!(writer.budget_exhausted);
+    }
+
+    #[test]
+    fn buffer_budget_releases_reservations() {
+        let budget = Arc::new(BufferBudget::new(16));
+        let mut first = budget.reservation();
+        assert!(first.try_grow_to(12));
+        assert!(!budget.reservation().try_grow_to(8));
+        drop(first);
+        assert!(budget.reservation().try_grow_to(16));
+    }
+
+    #[test]
+    fn json_node_estimate_ignores_structure_marks_inside_strings() {
+        assert_eq!(json_node_estimate(br#"{"text":"{,[,},]"}"#), 2);
+    }
+
+    #[test]
+    fn json_node_estimate_tracks_nested_values_and_escaped_quotes() {
+        assert_eq!(
+            json_node_estimate(br#"{"text":"\"{,\"","values":[0,1]}"#),
+            5
+        );
+    }
+
+    #[test]
+    fn buffer_budget_rejects_concurrent_reservations_over_limit() {
+        let budget = Arc::new(BufferBudget::new(16));
+        let mut first = budget.reservation();
+        let mut second = budget.reservation();
+        assert!(first.try_grow_to(10));
+        assert!(second.try_grow_to(6));
+        assert!(!second.try_grow_to(7));
+        drop(first);
+        assert!(second.try_grow_to(16));
+    }
+
+    #[test]
+    fn shrinking_reservation_releases_unused_capacity() {
+        let budget = Arc::new(BufferBudget::new(32));
+        let mut reservation = budget.reservation();
+        assert!(reservation.try_grow_to(24));
+        reservation.shrink_to(12);
+        let mut other = budget.reservation();
+        assert!(other.try_grow_to(20));
+        drop(other);
+        assert!(reservation.try_grow_to(32));
     }
 }

@@ -1,11 +1,9 @@
 [Unit]
 Description=Index-Translate Local Proxy
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/index-translate-proxy serve --config=%h/.config/index-translate-proxy/config.toml
+ExecStart=%h/.local/bin/index-translate-proxy serve --config=%h/.config/indextranslateproxy/config.toml
 WorkingDirectory=%h/.local/bin
 Restart=always
 RestartSec=5

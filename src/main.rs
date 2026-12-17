@@ -5,7 +5,7 @@ mod upstream;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use config::AppConfig;
+use config::{AppConfig, ProxyMode};
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -37,11 +37,20 @@ struct Cli {
     #[arg(long, global = true, env = "INDEX_TRANSLATE_UPSTREAM_PROXY")]
     upstream_proxy: Option<String>,
 
+    #[arg(long, global = true, value_enum)]
+    proxy_mode: Option<ProxyMode>,
+
     #[arg(long, global = true)]
     max_inflight: Option<usize>,
 
     #[arg(long, global = true)]
     max_request_bytes: Option<usize>,
+
+    #[arg(long, global = true)]
+    max_aggregate_requests: Option<usize>,
+
+    #[arg(long, global = true)]
+    max_buffer_memory_bytes: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]

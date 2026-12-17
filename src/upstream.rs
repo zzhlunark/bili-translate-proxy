@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ProxyMode};
 use anyhow::{Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, Proxy, Response, StatusCode};
@@ -22,6 +22,7 @@ pub struct Upstream {
 
 impl Upstream {
     pub fn new(config: Arc<AppConfig>) -> Result<Self> {
+        config.validate()?;
         let clients = build_clients(&config)?;
         Ok(Self {
             config,
@@ -58,9 +59,23 @@ impl Upstream {
         let mut last_error = None;
 
         for attempt in 0..4 {
-            let mut paths = vec![(&clients.direct, "direct")];
-            if let Some(fallback) = &clients.fallback {
-                paths.push((fallback, "proxy"));
+            let paths = match self.config.proxy_mode {
+                ProxyMode::DirectFirst => {
+                    let mut paths = vec![(&clients.direct, "direct")];
+                    if let Some(fallback) = &clients.fallback {
+                        paths.push((fallback, "proxy"));
+                    }
+                    paths
+                }
+                ProxyMode::ProxyOnly => clients
+                    .fallback
+                    .as_ref()
+                    .map(|client| vec![(client, "proxy")])
+                    .unwrap_or_default(),
+                ProxyMode::DirectOnly => vec![(&clients.direct, "direct")],
+            };
+            if paths.is_empty() {
+                anyhow::bail!("proxy-mode=proxy-only has no configured proxy egress");
             }
 
             for (client, label) in &paths {
@@ -171,16 +186,26 @@ fn build_clients(config: &AppConfig) -> Result<ClientSet> {
         .build()
         .context("could not build direct upstream client")?;
 
-    let fallback = if let Some(proxy) = config
+    let configured_proxy = config
         .upstream_proxy
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-    {
+        .map(str::to_owned);
+    let forced_proxy =
+        if config.proxy_mode == ProxyMode::ProxyOnly {
+            Some(configured_proxy.clone().or_else(|| environment_proxy_for(&config.api_base))
+            .context("proxy-mode=proxy-only requires an upstream proxy applicable to the API URL")?)
+        } else {
+            None
+        };
+    let fallback = if config.proxy_mode == ProxyMode::DirectOnly {
+        None
+    } else if let Some(proxy) = forced_proxy.or(configured_proxy) {
         Some(
             Client::builder()
                 .no_proxy()
-                .proxy(Proxy::all(proxy).with_context(|| {
-                    format!("invalid upstream proxy URL: {}", redact_proxy(proxy))
+                .proxy(Proxy::all(&proxy).with_context(|| {
+                    format!("invalid upstream proxy URL: {}", redact_proxy(&proxy))
                 })?)
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(timeout)
@@ -212,6 +237,56 @@ fn build_clients(config: &AppConfig) -> Result<ClientSet> {
     })
 }
 
+fn has_environment_proxy() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+fn environment_proxy_for(api_base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(api_base).ok()?;
+    environment_proxy_for_scheme(url.scheme(), |name| std::env::var(name).ok())
+}
+
+fn environment_proxy_for_scheme(
+    scheme: &str,
+    mut get: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    let names: &[&str] = match scheme {
+        "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        _ => return None,
+    };
+    names
+        .iter()
+        .find_map(|name| get(name).filter(|value| !value.trim().is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::environment_proxy_for_scheme;
+
+    #[test]
+    fn https_proxy_selection_ignores_http_only_proxy() {
+        let get = |name: &str| match name {
+            "HTTP_PROXY" => Some("http://http-only.example:8080".to_owned()),
+            _ => None,
+        };
+        assert_eq!(environment_proxy_for_scheme("https", get), None);
+        assert_eq!(
+            environment_proxy_for_scheme("http", get),
+            Some("http://http-only.example:8080".to_owned())
+        );
+    }
+}
+
 fn proxy_fingerprint(override_proxy: Option<&str>) -> String {
     let mut values = vec![override_proxy.unwrap_or("").to_owned()];
     for name in [
@@ -227,19 +302,6 @@ fn proxy_fingerprint(override_proxy: Option<&str>) -> String {
         values.push(std::env::var(name).unwrap_or_default());
     }
     values.join("\0")
-}
-
-fn has_environment_proxy() -> bool {
-    [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
 fn redact_proxy(proxy: &str) -> String {

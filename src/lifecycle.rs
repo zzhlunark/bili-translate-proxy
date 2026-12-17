@@ -56,11 +56,21 @@ pub async fn start_background(config: &AppConfig) -> Result<()> {
     }
     let executable = std::env::current_exe().context("could not locate proxy executable")?;
     let config_path = config.save_default()?;
+    #[cfg(windows)]
+    let mut command = if let Some(launcher) = windows_launcher_path(&executable) {
+        let mut command = Command::new("wscript.exe");
+        command.arg(launcher).arg("--config").arg(&config_path);
+        command
+    } else {
+        let mut command = Command::new(&executable);
+        command.arg("serve").arg("--config").arg(&config_path);
+        command
+    };
+    #[cfg(not(windows))]
     let mut command = Command::new(&executable);
+    #[cfg(not(windows))]
+    command.arg("serve").arg("--config").arg(&config_path);
     command
-        .arg("serve")
-        .arg("--config")
-        .arg(&config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -94,13 +104,18 @@ pub async fn stop(config: &AppConfig) -> Result<()> {
             &["--user", "stop", "index-translate-proxy.service"],
         )?;
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     if health_check(config).await {
         stop_pid_file(config).await?;
     }
     #[cfg(target_os = "macos")]
-    if health_check(config).await {
-        stop_launchd()?;
+    {
+        if launchd_plist_path().is_some_and(|path| path.exists()) {
+            stop_launchd()?;
+        }
+        if health_check(config).await {
+            stop_pid_file(config).await?;
+        }
     }
     if health_check(config).await {
         anyhow::bail!("proxy is still responding after stop")
@@ -176,7 +191,6 @@ async fn health_check(config: &AppConfig) -> bool {
 
 #[cfg(unix)]
 async fn stop_pid_file(config: &AppConfig) -> Result<()> {
-    use std::process::Stdio;
     let path = config
         .pid_file_path()
         .context("could not determine proxy PID file")?;
@@ -202,6 +216,14 @@ async fn stop_pid_file(config: &AppConfig) -> Result<()> {
     if recorded_config != expected_config {
         anyhow::bail!("PID file belongs to a different proxy configuration")
     }
+    if !process_matches_proxy(pid, Path::new(&expected_config))? {
+        if !health_check(config).await {
+            let _ = std::fs::remove_file(path);
+            println!("Proxy is not running.");
+            return Ok(());
+        }
+        anyhow::bail!("PID file does not identify the proxy process for this configuration")
+    }
     let result = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .stdout(Stdio::null())
@@ -219,6 +241,233 @@ async fn stop_pid_file(config: &AppConfig) -> Result<()> {
         sleep(Duration::from_millis(100)).await;
     }
     anyhow::bail!("proxy did not stop after SIGTERM")
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_matches_proxy(_pid: u32, _config_path: &Path) -> Result<bool> {
+    anyhow::bail!("safe process identity checks are not implemented for this Unix platform")
+}
+
+#[cfg(target_os = "linux")]
+fn process_matches_proxy(pid: u32, config_path: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let process_dir = PathBuf::from(format!("/proc/{pid}"));
+    let process_executable = match std::fs::read_link(process_dir.join("exe")) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not verify proxy executable"),
+    };
+    let process_executable = process_executable
+        .to_string_lossy()
+        .strip_suffix(" (deleted)")
+        .map(PathBuf::from)
+        .unwrap_or(process_executable);
+    let process_executable = process_executable
+        .canonicalize()
+        .context("could not resolve running proxy executable")?;
+    let current_executable = std::env::current_exe()?
+        .canonicalize()
+        .context("could not resolve current executable")?;
+    if process_executable != current_executable {
+        return Ok(false);
+    }
+
+    let command_line = match std::fs::read(process_dir.join("cmdline")) {
+        Ok(command_line) => command_line,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not verify proxy command line"),
+    };
+    let arguments = command_line
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .collect::<Vec<_>>();
+    if !arguments.iter().any(|argument| *argument == b"serve") {
+        return Ok(false);
+    }
+
+    let mut configured_path = None;
+    for (index, argument) in arguments.iter().enumerate() {
+        if let Some(value) = argument.strip_prefix(b"--config=") {
+            configured_path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            break;
+        }
+        if *argument == b"--config" {
+            configured_path = arguments
+                .get(index + 1)
+                .map(|value| PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            break;
+        }
+    }
+    let configured_path = match configured_path {
+        Some(path) => path,
+        None => {
+            let environment = match std::fs::read(process_dir.join("environ")) {
+                Ok(environment) => environment,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error).context("could not inspect proxy environment"),
+            };
+            let configured_path = environment
+                .split(|byte| *byte == 0)
+                .find_map(|entry| entry.strip_prefix(b"INDEX_TRANSLATE_CONFIG="))
+                .map(|value| PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            match configured_path {
+                Some(path) => path,
+                None => directories::ProjectDirs::from("", "Bilibili", "IndexTranslateProxy")
+                    .context("could not determine default proxy configuration path")?
+                    .config_dir()
+                    .join("config.toml"),
+            }
+        }
+    };
+    let configured_path = if configured_path.is_absolute() {
+        configured_path
+    } else {
+        let process_cwd = std::fs::canonicalize(process_dir.join("cwd"))
+            .context("could not resolve proxy working directory")?;
+        process_cwd.join(configured_path)
+    };
+    let configured_path = match std::fs::canonicalize(configured_path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not resolve proxy configuration path"),
+    };
+    let expected_path = match std::fs::canonicalize(config_path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not resolve expected configuration path"),
+    };
+    Ok(configured_path == expected_path)
+}
+
+#[cfg(target_os = "macos")]
+fn process_matches_proxy(pid: u32, config_path: &Path) -> Result<bool> {
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+    #[link(name = "c")]
+    extern "C" {
+        fn sysctl(
+            name: *mut c_int,
+            namelen: u32,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    let mut executable = [0 as c_char; 4096];
+    let result = unsafe {
+        proc_pidpath(
+            pid as c_int,
+            executable.as_mut_ptr().cast(),
+            executable.len() as u32,
+        )
+    };
+    if result <= 0 {
+        return Ok(false);
+    }
+    let executable_path = unsafe { std::ffi::CStr::from_ptr(executable.as_ptr()) };
+    let executable_path =
+        PathBuf::from(std::ffi::OsStr::from_bytes(executable_path.to_bytes())).canonicalize()?;
+    let current_executable = std::env::current_exe()?.canonicalize()?;
+    if executable_path != current_executable {
+        return Ok(false);
+    }
+
+    let mut mib = [1, 49, pid as c_int]; // CTL_KERN, KERN_PROCARGS2, pid
+    let mut buffer_len = 0usize;
+    let result = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut buffer_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || buffer_len < std::mem::size_of::<c_int>() {
+        return Ok(false);
+    }
+    let mut process_info = vec![0u8; buffer_len];
+    let result = unsafe {
+        sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            process_info.as_mut_ptr().cast(),
+            &mut buffer_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Ok(false);
+    }
+    process_info.truncate(buffer_len);
+    let argc_bytes = match process_info.get(..std::mem::size_of::<c_int>()) {
+        Some(bytes) => bytes,
+        None => return Ok(false),
+    };
+    let argc = c_int::from_ne_bytes(argc_bytes.try_into().expect("fixed-size integer"));
+    if argc < 2 {
+        return Ok(false);
+    }
+    let Some(executable_end) = process_info
+        .get(std::mem::size_of::<c_int>()..)
+        .and_then(|remaining| remaining.iter().position(|byte| *byte == 0))
+    else {
+        return Ok(false);
+    };
+    let mut offset = std::mem::size_of::<c_int>() + executable_end + 1;
+    while process_info.get(offset) == Some(&0) {
+        offset += 1;
+    }
+    let raw_arguments = process_info.get(offset..).unwrap_or_default();
+    let arguments = raw_arguments
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .take(argc as usize)
+        .collect::<Vec<_>>();
+    if arguments.len() != argc as usize || !arguments.iter().any(|argument| *argument == b"serve") {
+        return Ok(false);
+    }
+    let mut configured_path = None;
+    for (index, argument) in arguments.iter().enumerate() {
+        if let Some(value) = argument.strip_prefix(b"--config=") {
+            configured_path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            break;
+        }
+        if *argument == b"--config" {
+            configured_path = arguments
+                .get(index + 1)
+                .map(|value| PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+            break;
+        }
+    }
+    let configured_path = match configured_path {
+        Some(path) => path,
+        None => directories::ProjectDirs::from("", "Bilibili", "IndexTranslateProxy")
+            .context("could not determine default proxy configuration path")?
+            .config_dir()
+            .join("config.toml"),
+    };
+    let configured_path = match std::fs::canonicalize(configured_path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not resolve proxy configuration path"),
+    };
+    let expected_path = match std::fs::canonicalize(config_path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("could not resolve expected configuration path"),
+    };
+    Ok(configured_path == expected_path)
 }
 
 #[cfg(target_os = "linux")]
@@ -241,6 +490,21 @@ fn format_host(host: &str) -> String {
 }
 
 #[cfg(windows)]
+fn windows_launcher_path(executable: &Path) -> Option<PathBuf> {
+    let adjacent = executable.with_file_name("start_hidden.vbs");
+    if adjacent.is_file() {
+        return Some(adjacent);
+    }
+    executable
+        .ancestors()
+        .skip(1)
+        .find(|directory| {
+            directory.join("Cargo.toml").is_file() && directory.join("start_hidden.vbs").is_file()
+        })
+        .map(|directory| directory.join("start_hidden.vbs"))
+}
+
+#[cfg(windows)]
 fn install_windows(config_path: &Path) -> Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
@@ -251,11 +515,14 @@ fn install_windows(config_path: &Path) -> Result<()> {
         )
         .context("could not open current-user startup registry key")?;
     let executable = std::env::current_exe()?;
-    let launcher = executable.with_file_name("start_hidden.vbs");
-    if launcher.exists() {
+    if let Some(launcher) = windows_launcher_path(&executable) {
         run_key.set_value(
             "IndexTranslateProxy",
-            &format!("wscript.exe \"{}\"", launcher.display()),
+            &format!(
+                "wscript.exe \"{}\" --config \"{}\"",
+                launcher.display(),
+                config_path.display()
+            ),
         )?;
     } else {
         run_key.set_value(
@@ -274,8 +541,35 @@ fn install_windows(config_path: &Path) -> Result<()> {
 async fn stop_windows(config: &AppConfig) -> Result<()> {
     let executable = std::env::current_exe()?;
     let exe_text = executable.to_string_lossy().replace('\'', "''");
+    let config_path = config
+        .config_path()
+        .context("could not determine proxy configuration path")?;
+    let config_text = config_path.to_string_lossy().replace('\'', "''");
+    let implicit_config_path = std::env::var_os("INDEX_TRANSLATE_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::ProjectDirs::from("", "Bilibili", "IndexTranslateProxy")
+                .map(|dirs| dirs.config_dir().join("config.toml"))
+        });
+    let command_line_config_filter = if implicit_config_path.as_deref()
+        == Some(config_path.as_path())
+    {
+        format!(
+            "($_.CommandLine.IndexOf('{config_text}',[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine -notmatch '--config')"
+        )
+    } else {
+        format!(
+            "($_.CommandLine.IndexOf('{config_text}',[StringComparison]::OrdinalIgnoreCase) -ge 0)"
+        )
+    };
+    let launcher_filter = windows_launcher_path(&executable).map(|launcher| {
+        format!(
+            "$w=Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'wscript.exe' -and $_.CommandLine.IndexOf('{}',[StringComparison]::OrdinalIgnoreCase) -ge 0 -and {command_line_config_filter} }}; foreach($item in $w) {{ taskkill.exe /PID $item.ProcessId /T /F | Out-Null }}; Start-Sleep -Milliseconds 300;",
+            launcher.to_string_lossy().replace('\'', "''")
+        )
+    }).unwrap_or_default();
     let ps = format!(
-        "$p=Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{exe_text}' -and $_.CommandLine -match ' serve( |$)' }}; $p | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+        "{launcher_filter} $p=Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{exe_text}' -and $_.CommandLine -match ' serve( |$)' -and {command_line_config_filter} }}; $p | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
     );
     let result = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -322,7 +616,7 @@ fn install_systemd(config_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&unit_dir)?;
     let executable = std::env::current_exe()?;
     let unit = format!(
-        "[Unit]\nDescription=Index-Translate Local Proxy\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --config=\"{}\"\nWorkingDirectory=\"{}\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Index-Translate Local Proxy\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --config=\"{}\"\nWorkingDirectory=\"{}\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
         executable.display(), config_path.display(), executable.parent().unwrap_or(Path::new(".")).display()
     );
     std::fs::write(unit_dir.join("index-translate-proxy.service"), unit)?;
@@ -355,6 +649,7 @@ fn install_launchd(config_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let executable = std::env::current_exe()?;
     let label = "com.index.translate.proxy";
+    let domain = launchd_domain()?;
     let plist = dir.join(format!("{label}.plist"));
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>--config</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
@@ -367,7 +662,7 @@ fn install_launchd(config_path: &Path) -> Result<()> {
         "launchctl",
         &[
             "bootstrap",
-            "gui/501",
+            &domain,
             plist.to_str().context("non-UTF8 launchd path")?,
         ],
     )
@@ -375,10 +670,34 @@ fn install_launchd(config_path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn stop_launchd() -> Result<()> {
-    run_service(
-        "launchctl",
-        &["bootout", "gui/501/com.index.translate.proxy"],
-    )
+    let domain = launchd_domain()?;
+    let service = format!("{domain}/com.index.translate.proxy");
+    let loaded = Command::new("launchctl")
+        .args(["print", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("could not inspect launchd service")?;
+    if !loaded.success() {
+        return Ok(());
+    }
+    run_service("launchctl", &["bootout", &service])
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_domain() -> Result<String> {
+    let output = Command::new("id")
+        .arg("-u")
+        .output()
+        .context("could not determine current user ID")?;
+    if !output.status.success() {
+        anyhow::bail!("could not determine current user ID")
+    }
+    let uid = String::from_utf8(output.stdout)?.trim().to_owned();
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        anyhow::bail!("current user ID is invalid")
+    }
+    Ok(format!("gui/{uid}"))
 }
 
 #[cfg(target_os = "macos")]

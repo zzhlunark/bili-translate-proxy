@@ -66,7 +66,7 @@ cargo build --release
 ## 命令行
 
 ```text
-index-translate-proxy [serve] [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...]
+index-translate-proxy [serve] [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...] [--proxy-mode direct-first|proxy-only|direct-only] [--max-aggregate-requests N] [--max-buffer-memory-bytes BYTES]
 index-translate-proxy test
 index-translate-proxy setup
 index-translate-proxy install
@@ -79,7 +79,9 @@ index-translate-proxy doctor
 
 `serve` 是默认命令。`--host` 默认为 `127.0.0.1`，端口默认为 `8080`，上游模型默认为 `Index-Translate-35B-A3B`，API 地址默认为 `https://index-translate.bilibili.com/v1`。将 host 设为 `0.0.0.0` 会监听局域网接口，只应在可信网络中使用。
 
-显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。未指定时会使用代理环境变量作为直连失败后的回退路径。
+显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。在 `direct-first` 模式下，代理环境变量也可作为直连失败后的回退路径。
+
+代理路由模式可用 `--proxy-mode direct-first|proxy-only|direct-only` 设置，也可以在 TOML 中使用 `proxy_mode`。默认 `direct-first`，先直连，再按现有回退规则尝试代理。`proxy-only` 只走显式代理或环境代理，未配置代理时启动会报错。`direct-only` 始终直连并忽略代理配置。
 
 可以使用 TOML 配置文件和 `--config` 参数保存运行配置。例如：
 
@@ -91,9 +93,14 @@ api_base = "https://index-translate.bilibili.com/v1"
 max_inflight = 128
 max_request_bytes = 16777216
 max_response_bytes = 33554432
+proxy_mode = "direct-first"
+max_aggregate_requests = 4
+max_buffer_memory_bytes = 201326592
 ```
 
 环境变量 `INDEX_TRANSLATE_CONFIG` 可以指定配置文件路径。命令行参数优先级高于配置文件。
+
+运行中的服务不会热加载配置文件。修改配置后需要重启服务。
 
 当前 Python 版 CLI 仍可单独使用：
 
@@ -111,6 +118,37 @@ python proxy.py serve [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base
 - `GET /v1/models` 和 `GET /models`，返回可用模型。
 - `GET /`、`GET /healthz` 和 `GET /v1/healthz`，健康检查。
 - `OPTIONS`，CORS 预检。
+
+## 兼容行为与资源边界
+
+| Header | 上游请求处理 | 返回客户端时的处理 |
+|---|---|---|
+| `Content-Type` | 固定为 `application/json` | 若上游提供则转发 |
+| `User-Agent` | 固定为 `Index-Translate-Proxy/2.0` | 不转发 |
+| `Host`、`Content-Length` | 由 HTTP 客户端库根据上游 URL 和序列化后的 JSON 生成 | 不转发 |
+| `Accept-Encoding` / `Content-Encoding` | 压缩协商由 HTTP 客户端库处理 | gzip、Brotli 和 deflate 会自动解压，压缩头不会原样转发 |
+| `Authorization`、`Cookie`、`Referer` | 不从客户端透传 | 不从上游响应透传 |
+| hop-by-hop headers，例如 `Connection`、`Transfer-Encoding`、`Upgrade` | 不从客户端透传 | 不透传 |
+| `Cache-Control`、`Retry-After` | 不透传 | 若上游提供则转发 |
+
+原生实现只把标准化后的 JSON 请求体发送到上游，不透传客户端提供的请求头。响应只复制表中列出的头。
+
+流式 Chat Completions 会转发上游 SSE 内容。非流式 Chat Completions 会聚合 SSE 事件为一个 JSON 响应。聚合器按 `tool_calls.index` 合并工具调用，并拼接分片的 `function.arguments`。上游工具调用索引用于分片合并，不会出现在最终工具调用对象中。`finish_reason`、`usage` 和 `system_fingerprint` 使用最后一个非空值，`usage` 未提供时结果中的字段为 `null`。缺少或格式错误的工具调用索引会返回上游格式错误。代理不会自动请求上游附带 `usage`。
+
+默认资源限制如下。`max_inflight` 限制同时处理的上游请求数，流式请求会一直占用一个名额直到流结束。`max_connections` 限制同时接受的本地连接数。`max_aggregate_requests` 限制同时执行非流式 Chat Completions SSE 聚合的请求数。`max_response_bytes` 是每个上游响应的读取上限。`max_buffer_memory_bytes` 为缓冲内容设置全局预算。它是针对客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的保守估算，不包括运行时、连接池等固定开销，也不是进程 RSS 的硬上限。
+
+| 配置项 | 默认值 | 作用 |
+|---|---:|---|
+| `max_inflight` | 128 | 同时处理的上游请求数 |
+| `max_connections` | 256 | 同时接受的本地 TCP 连接数 |
+| `max_aggregate_requests` | 4 | 同时执行非流式 Chat Completions SSE 聚合的请求数 |
+| `max_request_bytes` | 16 MiB | 单个客户端请求体上限 |
+| `max_response_bytes` | 32 MiB | 单个上游响应上限，流式、错误响应和非流式聚合均受限 |
+| `max_buffer_memory_bytes` | 192 MiB | 客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的估算缓冲预算 |
+
+当聚合并发槽位已满或缓冲预算不足时，新请求会收到 `503 Service Unavailable` 和 `Retry-After: 1`，可稍后重试。单次缓冲响应仍受 `max_response_bytes` 限制。此预算约束明确计入的缓冲数据，不应理解为总内存占用或完整 RSS 上限。
+
+Rust 原生实现启用 rustls 和编译进依赖的 WebPKI 根证书，不依赖操作系统证书存储。证书根集合会随依赖版本更新。
 
 ## 开发验证
 
