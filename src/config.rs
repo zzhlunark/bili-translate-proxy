@@ -40,9 +40,7 @@ pub struct AppConfig {
     pub max_buffer_memory_bytes: usize,
     pub upstream_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
-    pub log_file: Option<PathBuf>,
     pub autostart_silent: bool,
-    pub autostart_enabled: bool,
     #[serde(skip)]
     pub config_file: Option<PathBuf>,
 }
@@ -64,9 +62,7 @@ impl Default for AppConfig {
             max_buffer_memory_bytes: 192 * 1024 * 1024,
             upstream_timeout_secs: 180,
             stream_idle_timeout_secs: 45,
-            log_file: None,
             autostart_silent: true,
-            autostart_enabled: false,
             config_file: None,
         }
     }

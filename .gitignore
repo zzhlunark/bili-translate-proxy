@@ -1,20 +1,13 @@
-# Logs
-proxy_requests.log
-proxy.out.log
-proxy.err.log
+# Build and distribution output
+/target/
+/dist/
+
+# Runtime logs
 *.log
 
-# Python
-__pycache__/
-*.pyc
-*.egg-info/
-build/
-dist/
-target/
-
-# OS
+# OS metadata
 .DS_Store
 Thumbs.db
 
-# Keep the checked-in Windows release binary available for direct use
+# Keep the checked-in Windows x64 release binary available for direct use
 !/index-translate-proxy.exe

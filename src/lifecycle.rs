@@ -31,19 +31,14 @@ pub async fn setup(config: AppConfig) -> Result<()> {
         || answer.trim().eq_ignore_ascii_case("y")
         || answer.trim().eq_ignore_ascii_case("yes")
     {
-        install(config).await?;
+        enable_autostart_with_output(&config, true).await?;
     }
     Ok(())
 }
 
-pub async fn install(config: AppConfig) -> Result<()> {
-    enable_autostart_with_output(&config, true).await
-}
-
 async fn enable_autostart_with_output(config: &AppConfig, output: bool) -> Result<()> {
-    let mut config = config.clone();
-    config.autostart_enabled = true;
-    set_stored_autostart_preferences(&config, true)?;
+    let config = config.clone();
+    save_autostart_preferences(&config)?;
     let path = config
         .config_path()
         .context("could not determine proxy configuration path")?;
@@ -63,12 +58,11 @@ pub async fn enable_autostart(config: &AppConfig) -> Result<()> {
     enable_autostart_with_output(config, true).await
 }
 
-fn set_stored_autostart_preferences(config: &AppConfig, enabled: bool) -> Result<()> {
+fn save_autostart_preferences(config: &AppConfig) -> Result<()> {
     let path = config
         .config_path()
         .context("could not determine proxy configuration path")?;
     let mut stored = AppConfig::load(Some(&path))?;
-    stored.autostart_enabled = enabled;
     stored.autostart_silent = config.autostart_silent;
     stored.save_default()?;
     Ok(())
@@ -123,11 +117,11 @@ pub async fn autostart_silent(config: &AppConfig) -> Result<bool> {
     }
 }
 
-pub async fn set_autostart_silent(config: &AppConfig, silent: bool) -> Result<()> {
+async fn set_autostart_silent(config: &AppConfig, silent: bool) -> Result<()> {
     let mut stored = AppConfig::load(config.config_path().as_deref())?;
     stored.autostart_silent = silent;
     stored.save_default()?;
-    refresh_autostart(&stored)?;
+    refresh_autostart(&stored, silent)?;
     Ok(())
 }
 
@@ -137,53 +131,29 @@ pub async fn toggle_autostart_silent(config: &AppConfig) -> Result<bool> {
     Ok(silent)
 }
 
-fn set_stored_autostart_enabled(config: &AppConfig, enabled: bool) -> Result<()> {
-    let path = config
-        .config_path()
-        .context("could not determine proxy configuration path")?;
-    let mut stored = AppConfig::load(Some(&path))?;
-    stored.autostart_enabled = enabled;
-    stored.save_default()?;
-    Ok(())
-}
-
-pub async fn autostart_enabled(config: &AppConfig) -> Result<bool> {
+pub async fn autostart_enabled() -> Result<bool> {
     #[cfg(windows)]
     {
-        let enabled = windows_autostart_command()?.is_some();
-        if enabled != config.autostart_enabled {
-            set_stored_autostart_enabled(config, enabled)?;
-        }
-        Ok(enabled)
+        Ok(windows_autostart_command()?.is_some())
     }
     #[cfg(target_os = "linux")]
     {
-        let enabled = systemd_service_is_enabled()?;
-        if enabled != config.autostart_enabled {
-            set_stored_autostart_enabled(config, enabled)?;
-        }
-        Ok(enabled)
+        systemd_service_is_enabled()
     }
     #[cfg(target_os = "macos")]
     {
-        let enabled = launchd_service_is_loaded()
-            .unwrap_or_else(|_| launchd_plist_path().is_some_and(|path| path.exists()));
-        if enabled != config.autostart_enabled {
-            set_stored_autostart_enabled(config, enabled)?;
-        }
-        Ok(enabled)
+        launchd_service_is_loaded()
+            .or_else(|_| Ok(launchd_plist_path().is_some_and(|path| path.exists())))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = config;
         Ok(false)
     }
 }
 
 pub async fn toggle_autostart_enabled(config: &AppConfig) -> Result<bool> {
-    let enabled = !autostart_enabled(config).await?;
+    let enabled = !autostart_enabled().await?;
     if enabled {
-        set_stored_autostart_preferences(config, true)?;
         enable_autostart_with_output(config, false).await?;
     } else {
         disable_and_stop_with_output(config, false).await?;
@@ -195,20 +165,22 @@ pub async fn proxy_running(config: &AppConfig) -> bool {
     health_check(config).await
 }
 
-fn refresh_autostart(config: &AppConfig) -> Result<()> {
+fn refresh_autostart(config: &AppConfig, silent: bool) -> Result<()> {
     #[cfg(windows)]
     if autostart_is_enabled()? {
         let config_path = config
             .config_path()
             .context("could not determine proxy configuration path")?;
-        install_windows(&config_path, config.autostart_silent)?;
+        install_windows(&config_path, silent)?;
     }
     #[cfg(target_os = "linux")]
     if systemd_service_is_enabled()? {
         let config_path = config
             .config_path()
             .context("could not determine proxy configuration path")?;
-        install_systemd(config, &config_path)?;
+        let mut updated_config = config.clone();
+        updated_config.autostart_silent = silent;
+        install_systemd(&updated_config, &config_path)?;
         run_service("systemctl", &["--user", "daemon-reload"])?;
     }
     #[cfg(target_os = "macos")]
@@ -216,12 +188,12 @@ fn refresh_autostart(config: &AppConfig) -> Result<()> {
         let config_path = config
             .config_path()
             .context("could not determine proxy configuration path")?;
-        install_launchd(&config_path, config.autostart_silent)?;
+        install_launchd(&config_path, silent)?;
     }
     Ok(())
 }
 
-async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
+pub async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     #[cfg(windows)]
     uninstall_windows()?;
     #[cfg(target_os = "linux")]
@@ -241,15 +213,10 @@ async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Resul
         uninstall_launchd()?;
     }
     stop_with_output(config, output).await?;
-    set_stored_autostart_enabled(config, false)?;
     if output {
         println!("Autostart disabled and proxy stopped.");
     }
     Ok(())
-}
-
-pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
-    disable_and_stop_with_output(config, true).await
 }
 
 pub async fn start_background(config: &AppConfig) -> Result<()> {
@@ -297,6 +264,12 @@ async fn start_background_with_output(config: &AppConfig, output: bool) -> Resul
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    command.current_dir(
+        executable
+            .parent()
+            .context("could not determine executable directory")?,
+    );
     command.spawn().context("could not start the proxy")?;
     for _ in 0..20 {
         if health_check(config).await {
@@ -344,33 +317,6 @@ async fn stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     if output {
         println!("Proxy stopped.");
     }
-    Ok(())
-}
-
-pub async fn uninstall(config: &AppConfig) -> Result<()> {
-    #[cfg(windows)]
-    uninstall_windows()?;
-    #[cfg(target_os = "linux")]
-    if systemd_service_is_enabled()? || systemd_unit_path().is_some_and(|path| path.exists()) {
-        run_service(
-            "systemctl",
-            &[
-                "--user",
-                "disable",
-                "--now",
-                "index-translate-proxy.service",
-            ],
-        )?;
-    }
-    #[cfg(target_os = "macos")]
-    if launchd_plist_path().is_some_and(|path| path.exists()) {
-        uninstall_launchd()?;
-    }
-    stop(config).await?;
-    let mut config = config.clone();
-    config.autostart_enabled = false;
-    config.save_default()?;
-    println!("Autostart removed.");
     Ok(())
 }
 
@@ -972,14 +918,13 @@ fn install_systemd(config: &AppConfig, config_path: &Path) -> Result<()> {
     );
     std::fs::write(unit_dir.join("index-translate-proxy.service"), unit)?;
     run_service("systemctl", &["--user", "daemon-reload"])?;
-    set_stored_autostart_preferences(config, true)?;
     run_service(
         "systemctl",
         &["--user", "enable", "--now", "index-translate-proxy.service"],
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_service(program: &str, args: &[&str]) -> Result<()> {
     let status = Command::new(program)
         .args(args)
@@ -1093,18 +1038,6 @@ fn uninstall_launchd() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_service(program: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(program)
-        .args(args)
-        .status()
-        .with_context(|| format!("could not run {program}"))?;
-    if !status.success() {
-        anyhow::bail!("{program} {:?} failed with {status}", args);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -1112,9 +1045,4 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('\"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-#[allow(dead_code)]
-fn _path_is_file(path: &PathBuf) -> bool {
-    Path::new(path).is_file()
 }

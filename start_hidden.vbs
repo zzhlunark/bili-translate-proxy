@@ -1,48 +1,43 @@
-' ============================================================
-'  Index-Translate local proxy startup launcher
-'  Keeps the native proxy alive and restarts it after an exit.
-'  Python watchdog remains available for the legacy engine.
-' ============================================================
+' Index-Translate login-start launcher and process supervisor.
 Option Explicit
-Dim WshShell, fso, scriptDir, py, logOut, logErr, cmd, nativeExe
-Dim configPath, argumentIndex, args, showConsole, windowStyle
-Set WshShell = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-Set args = WScript.Arguments
+
+Dim shell, fileSystem, scriptDirectory, executablePath, logDirectory
+Dim logOutput, logError, configPath, arguments, index, showConsole, windowStyle, command
+
+Set shell = CreateObject("WScript.Shell")
+Set fileSystem = CreateObject("Scripting.FileSystemObject")
+scriptDirectory = fileSystem.GetParentFolderName(WScript.ScriptFullName)
+Set arguments = WScript.Arguments
 showConsole = False
-For argumentIndex = 0 To args.Count - 1
-  Select Case LCase(args(argumentIndex))
+
+For index = 0 To arguments.Count - 1
+  Select Case LCase(arguments(index))
     Case "--config"
-      If argumentIndex + 1 < args.Count Then configPath = args(argumentIndex + 1)
+      If index + 1 < arguments.Count Then configPath = arguments(index + 1)
     Case "--visible"
       showConsole = True
     Case "--silent"
       showConsole = False
   End Select
 Next
+
+executablePath = scriptDirectory & "\index-translate-proxy.exe"
+If Not fileSystem.FileExists(executablePath) Then WScript.Quit 1
+
+logDirectory = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\Bilibili"
+If Not fileSystem.FolderExists(logDirectory) Then fileSystem.CreateFolder logDirectory
+logDirectory = logDirectory & "\IndexTranslateProxy"
+If Not fileSystem.FolderExists(logDirectory) Then fileSystem.CreateFolder logDirectory
+logOutput = logDirectory & "\proxy.out.log"
+logError = logDirectory & "\proxy.err.log"
+
 windowStyle = 0
 If showConsole Then windowStyle = 1
+command = "%COMSPEC% /d /s /c """"" & executablePath & """ serve"
+If configPath <> "" Then command = command & " --config """ & configPath & """"
+command = command & " >> """ & logOutput & """ 2>> """ & logError & """"
 
-nativeExe = scriptDir & "\index-translate-proxy.exe"
-If Not fso.FileExists(nativeExe) Then nativeExe = scriptDir & "\target\release\index-translate-proxy.exe"
-If Not fso.FileExists(nativeExe) Then nativeExe = scriptDir & "\target\debug\index-translate-proxy.exe"
-logOut = scriptDir & "\proxy.out.log"
-logErr = scriptDir & "\proxy.err.log"
-
-' Prefer the packaged native program and supervise it so unexpected exits restart.
-If fso.FileExists(nativeExe) Then
-  cmd = "%COMSPEC% /d /s /c """"" & nativeExe & """ serve"
-  If configPath <> "" Then cmd = cmd & " --config """ & configPath & """"
-  cmd = cmd & " >> """ & logOut & """ 2>> """ & logErr & """"
-  Do
-    WshShell.Run cmd, windowStyle, True
-    WScript.Sleep 5000
-  Loop
-Else
-  py = "py"
-  If WshShell.Run("cmd /c where py >nul 2>&1", 0, True) <> 0 Then py = "python"
-  cmd = "%COMSPEC% /c """"" & py & """ """ & scriptDir & "\watchdog.py"" > """ & logOut & """ 2> """ & logErr & """"
-  WshShell.Run cmd, windowStyle, False
-End If
-Set WshShell = Nothing
+Do
+  shell.Run command, windowStyle, True
+  WScript.Sleep 5000
+Loop

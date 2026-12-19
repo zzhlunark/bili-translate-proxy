@@ -56,20 +56,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the proxy in the foreground.
     Serve,
     /// Open the interactive terminal UI. Exiting leaves the proxy running.
     Menu,
-    /// Start the proxy in the background without changing autostart settings.
+    /// Start the proxy in the background without changing login-start settings.
     Start,
     Test,
     Setup,
     /// Enable login startup and start the proxy.
+    #[command(alias = "install")]
     Enable,
-    Install,
     Stop,
     /// Disable login startup and stop the proxy.
+    #[command(alias = "uninstall")]
     Disable,
-    Uninstall,
     Status,
     Restart,
     Doctor,
@@ -77,26 +78,8 @@ enum Command {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let command = cli
-        .command
-        .as_ref()
-        .map(|command| match command {
-            Command::Serve => Command::Serve,
-            Command::Menu => Command::Menu,
-            Command::Start => Command::Start,
-            Command::Test => Command::Test,
-            Command::Setup => Command::Setup,
-            Command::Enable => Command::Enable,
-            Command::Install => Command::Install,
-            Command::Stop => Command::Stop,
-            Command::Disable => Command::Disable,
-            Command::Uninstall => Command::Uninstall,
-            Command::Status => Command::Status,
-            Command::Restart => Command::Restart,
-            Command::Doctor => Command::Doctor,
-        })
-        .unwrap_or(Command::Menu);
+    let mut cli = Cli::parse();
+    let command = cli.command.take().unwrap_or(Command::Menu);
     if matches!(&command, Command::Menu)
         && (!std::io::IsTerminal::is_terminal(&std::io::stdin())
             || !std::io::IsTerminal::is_terminal(&std::io::stdout()))
@@ -116,10 +99,8 @@ async fn main() -> Result<()> {
         Command::Test => upstream::self_test(&config).await,
         Command::Setup => lifecycle::setup(config).await,
         Command::Enable => lifecycle::enable_autostart(&config).await,
-        Command::Install => lifecycle::install(config).await,
         Command::Stop => lifecycle::stop(&config).await,
-        Command::Disable => lifecycle::disable_and_stop(&config).await,
-        Command::Uninstall => lifecycle::uninstall(&config).await,
+        Command::Disable => lifecycle::disable_and_stop_with_output(&config, true).await,
         Command::Status => lifecycle::status(&config).await,
         Command::Restart => {
             lifecycle::stop(&config).await?;

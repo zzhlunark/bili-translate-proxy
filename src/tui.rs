@@ -109,7 +109,7 @@ async fn run_loop(
     let mut view = ViewState {
         selected: 0,
         running: lifecycle::proxy_running(config).await,
-        autostart: lifecycle::autostart_enabled(config).await?,
+        autostart: lifecycle::autostart_enabled().await?,
         silent: lifecycle::autostart_silent(config).await?,
         hovered_copy: None,
         message: String::from(
@@ -131,7 +131,7 @@ async fn run_loop(
                     Err(error) => format!("操作任务失败：{error}"),
                 };
                 view.running = lifecycle::proxy_running(config).await;
-                view.autostart = lifecycle::autostart_enabled(config).await?;
+                view.autostart = lifecycle::autostart_enabled().await?;
                 view.silent = lifecycle::autostart_silent(config).await?;
             }
         }

@@ -2,7 +2,7 @@
 
 把 Bilibili 免费的 [Index-Translate API](https://index-translate.bilibili.com/) 包装为 OpenAI 兼容服务，供陪读蛙、沉浸式翻译和其他兼容客户端调用。
 
-项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。当前仓库仍保留旧版 Python 实现作为兼容回退路径。Linux 和 macOS 需要在对应平台构建原生程序。
+项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。Linux 和 macOS 当前需要安装 Rust 工具链并在对应平台构建，跨平台发行包尚未提供。
 
 ## 功能
 
@@ -17,9 +17,9 @@
 
 ### 目标发行包
 
-仓库根目录已经包含 Windows x64 原生可执行程序和启动脚本，用户无需安装 Python 或 Rust。
+仓库根目录包含 Windows x64 原生可执行程序，用户无需安装 Rust。
 
-当前 `setup.bat`、`run_windows.bat`、`install_autostart.bat`、`stop_proxy.bat` 和 `uninstall.bat` 会优先使用同目录的原生程序，也保留 Python 旧实现作为回退路径。
+Windows 版本以单个 exe 作为 TUI 和 CLI 入口。开机自启动还需要将 `start_hidden.vbs` 与 exe 保存在同一目录。
 
 ### 直接运行仓库内的 Windows 版本
 
@@ -48,9 +48,9 @@ cargo build --release
 
 ## macOS 和 Linux
 
-原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`install`、`stop`、`disable` 和 `uninstall` 命令。跨平台发行包和各平台生命周期命令仍需在对应系统上构建、安装和验证。在获得对应平台验证的发行包之前，不应把 Rust 源码目录视为即开即用的安装包。
+原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`stop`、`disable`、`status`、`restart` 和 `doctor` 命令。跨平台发行包和各平台生命周期命令仍需在对应系统上构建、安装和验证。在获得对应平台验证的发行包之前，不应把 Rust 源码目录视为即开即用的安装包。
 
-Linux 的 systemd 用户服务和 macOS 的 launchd 配置由 `install` 管理。也可以在前台运行 `serve`。从源码构建的命令为：
+Linux 的 systemd 用户服务和 macOS 的 launchd 配置由 `enable` 管理。也可以在前台运行 `serve`。从源码构建的命令为：
 
 ```bash
 cargo build --release
@@ -76,16 +76,15 @@ cargo build --release
 ## 命令行
 
 ```text
-index-translate-proxy [serve] [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...] [--proxy-mode direct-first|proxy-only|direct-only] [--max-aggregate-requests N] [--max-buffer-memory-bytes BYTES]
+index-translate-proxy
+index-translate-proxy serve [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...] [--proxy-mode direct-first|proxy-only|direct-only] [--max-aggregate-requests N] [--max-buffer-memory-bytes BYTES]
 index-translate-proxy menu
 index-translate-proxy start
 index-translate-proxy test
 index-translate-proxy setup
 index-translate-proxy enable
-index-translate-proxy install
 index-translate-proxy stop
 index-translate-proxy disable
-index-translate-proxy uninstall
 index-translate-proxy status
 index-translate-proxy restart
 index-translate-proxy doctor
@@ -106,7 +105,7 @@ Windows 下推荐使用 CLI 管理后台服务。`start` 会在后台启动代�
 
 原生 Windows 后台入口使用隐藏启动器并监督代理进程，正常运行时不会占用任务栏。只有执行 CLI 管理命令时才会在当前终端显示输出。
 
-双击 `run_windows.bat`、直接运行 `index-translate-proxy.exe` 或运行 `index-translate-proxy menu` 都会打开 TUI。菜单提供后台启动、停止、重启、启用或取消开机启动、静默启动设置、状态检查和上游测试。选择退出只关闭 UI，已经启动的后台代理会继续运行。连接信息中的 API Key 是示例值 `index`，当前本地代理接受任意客户端 API Key。若启动脚本找不到原生 exe，它仍会回退到旧版 Python 服务入口。Windows 图标会嵌入重新构建的 exe，图标源文件位于 `assets/index-translate.ico`。
+直接运行 `index-translate-proxy.exe` 或运行 `index-translate-proxy menu` 都会打开 TUI。菜单提供后台启动、停止、重启、启用或取消开机启动、静默启动设置、状态检查和上游测试。选择退出只关闭 UI，已经启动的后台代理会继续运行。连接信息中的 API Key 是示例值 `index`，当前本地代理接受任意客户端 API Key。Windows 图标会嵌入重新构建的 exe，图标源文件位于 `assets/index-translate.ico`。
 
 显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。在 `direct-first` 模式下，代理环境变量也可作为直连失败后的回退路径。
 
@@ -130,14 +129,6 @@ max_buffer_memory_bytes = 201326592
 环境变量 `INDEX_TRANSLATE_CONFIG` 可以指定配置文件路径。命令行参数优先级高于配置文件。
 
 运行中的服务不会热加载配置文件。修改配置后需要重启服务。
-
-当前 Python 版 CLI 仍可单独使用：
-
-```text
-python proxy.py serve [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...]
-```
-
-它依赖 Python 3.8 或更高版本。仓库内 Windows x64 原生程序不依赖 Python。
 
 ## HTTP 接口
 
