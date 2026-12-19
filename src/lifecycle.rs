@@ -778,7 +778,7 @@ fn windows_startup_is_silent(command: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::{windows_autostart_startup_command, windows_startup_mode};
     use std::path::Path;
