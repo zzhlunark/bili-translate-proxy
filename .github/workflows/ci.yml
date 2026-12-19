@@ -109,7 +109,7 @@ jobs:
           mkdir -p "$directory"
           cp "target/${{ matrix.target }}/release/index-translate-proxy" "$directory/"
           cp README.md LICENSE "$directory/"
-          tar -C dist -czf "$artifact.tar.gz" "$artifact"
+          tar -C dist -czf "dist/$artifact.tar.gz" "$artifact"
 
       - name: Upload Windows bundle
         if: runner.os == 'Windows'
