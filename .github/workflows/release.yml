@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  quality:
+    name: Format and test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Linux tests
+        run: cargo test --locked
+
+  build:
+    name: ${{ matrix.artifact }}
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            artifact: index-translate-proxy-windows-x64
+            native: true
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: index-translate-proxy-macos-x64
+            native: true
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: index-translate-proxy-macos-arm64
+            native: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: index-translate-proxy-linux-x64
+            native: true
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            artifact: index-translate-proxy-linux-arm64
+            native: false
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux ARM64 linker
+        if: runner.os == 'Linux' && matrix.native == false
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu
+
+      - name: Test native target on Windows
+        if: matrix.native == true && runner.os == 'Windows'
+        shell: pwsh
+        run: cargo test --locked --target '${{ matrix.target }}'
+
+      - name: Test native target on Unix
+        if: matrix.native == true && runner.os != 'Windows'
+        shell: bash
+        run: cargo test --locked --target '${{ matrix.target }}'
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Package Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG -replace '[^A-Za-z0-9._-]', '-'
+          $directory = Join-Path 'dist' '${{ matrix.artifact }}'
+          $archive = Join-Path 'dist' ('${{ matrix.artifact }}-' + $version + '.zip')
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          Copy-Item 'target/${{ matrix.target }}/release/index-translate-proxy.exe' $directory
+          Copy-Item 'start_hidden.vbs' $directory
+          Copy-Item 'README.md' $directory
+          Copy-Item 'LICENSE' $directory
+          Compress-Archive -Path (Join-Path $directory '*') -DestinationPath $archive -Force
+
+      - name: Package Unix bundle
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG//[^A-Za-z0-9._-]/-}"
+          artifact='${{ matrix.artifact }}'
+          directory="dist/$artifact"
+          archive="dist/$artifact-$version.tar.gz"
+          mkdir -p "$directory"
+          cp "target/${{ matrix.target }}/release/index-translate-proxy" "$directory/"
+          cp README.md LICENSE "$directory/"
+          tar -C dist -czf "$archive" "$artifact"
+
+      - name: Upload Windows release package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload Unix release package
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release packages
+        run: find dist -maxdepth 1 -type f -print
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }}" --generate-notes

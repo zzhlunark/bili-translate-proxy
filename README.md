@@ -2,7 +2,7 @@
 
 把 Bilibili 免费的 [Index-Translate API](https://index-translate.bilibili.com/) 包装为 OpenAI 兼容服务，供陪读蛙、沉浸式翻译和其他兼容客户端调用。
 
-项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。Linux 和 macOS 当前需要安装 Rust 工具链并在对应平台构建，跨平台发行包尚未提供。
+项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。版本标签会通过 GitHub Actions 构建 Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 便携包。
 
 ## 功能
 
@@ -48,7 +48,7 @@ cargo build --release
 
 ## macOS 和 Linux
 
-原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`stop`、`disable`、`status`、`restart` 和 `doctor` 命令。跨平台发行包和各平台生命周期命令仍需在对应系统上构建、安装和验证。在获得对应平台验证的发行包之前，不应把 Rust 源码目录视为即开即用的安装包。
+原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`stop`、`disable`、`status`、`restart` 和 `doctor` 命令。各平台 Release 包由版本标签触发构建，当前 v0.2.0 已发布的附件仍只有 Windows x64。Linux ARM64 包使用 glibc 目标，适用于与构建环境兼容的 Linux 发行版。
 
 Linux 的 systemd 用户服务和 macOS 的 launchd 配置由 `enable` 管理。也可以在前台运行 `serve`。从源码构建的命令为：
 
