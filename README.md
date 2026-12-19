@@ -29,7 +29,9 @@
 .\index-translate-proxy.exe
 ```
 
-程序默认进入 TUI。使用方向键或 `j`/`k` 移动，按 Enter 执行，按 `1`–`8` 使用快捷键，按 `q`、Esc 或 Ctrl+C 退出。后台操作完成后才可以退出，已启动的代理会在 TUI 退出后继续运行。
+程序默认进入中文 TUI。使用方向键或 `j`/`k` 移动，按 Enter 执行，按 `1`–`7` 执行服务操作，按 `8`、`9`、`0` 复制模型名称、Base URL 和 API Key。也可以点击连接信息旁的复制按钮。按 `q`、Esc 或 Ctrl+C 退出。后台操作完成后才可以退出，已启动的代理会在 TUI 退出后继续运行。
+
+服务运行状态、开机自启动和静默启动设置都会在菜单中显示“已开启”或“已关闭”。静默启动默认开启，自启动时不会显示命令行窗口。选择“静默启动”可切换设置，关闭后登录启动会显示控制台窗口。
 
 如果要从源码重新构建，才需要 Rust stable 工具链：
 
@@ -89,7 +91,7 @@ index-translate-proxy restart
 index-translate-proxy doctor
 ```
 
-`serve` 是默认命令。`--host` 默认为 `127.0.0.1`，端口默认为 `8080`，上游模型默认为 `Index-Translate-35B-A3B`，API 地址默认为 `https://index-translate.bilibili.com/v1`。将 host 设为 `0.0.0.0` 会监听局域网接口，只应在可信网络中使用。
+不带子命令时会打开中文 TUI。`serve` 会在前台运行代理服务。`--host` 默认为 `127.0.0.1`，端口默认为 `8080`，上游模型默认为 `Index-Translate-35B-A3B`，API 地址默认为 `https://index-translate.bilibili.com/v1`。将 host 设为 `0.0.0.0` 会监听局域网接口，只应在可信网络中使用。
 
 Windows 下推荐使用 CLI 管理后台服务。`start` 会在后台启动代理，不创建控制台窗口，不修改开机启动设置。`stop` 会停止当前配置对应的后台代理。`restart` 会先停止再以后台方式启动代理。`enable` 会注册当前用户登录时自动启动，并立即启动后台代理。`disable` 会取消当前用户的开机启动并停止代理。`status` 可以检查代理是否正在运行。
 
@@ -104,7 +106,7 @@ Windows 下推荐使用 CLI 管理后台服务。`start` 会在后台启动代�
 
 原生 Windows 后台入口使用隐藏启动器并监督代理进程，正常运行时不会占用任务栏。只有执行 CLI 管理命令时才会在当前终端显示输出。
 
-双击 `run_windows.bat`、直接运行 `index-translate-proxy.exe` 或运行 `index-translate-proxy menu` 都会打开 TUI。菜单提供后台启动、停止、重启、启用或取消开机启动、状态检查和上游测试。选择退出只关闭 UI，已经启动的后台代理会继续运行。若启动脚本找不到原生 exe，它仍会回退到旧版 Python 服务入口。
+双击 `run_windows.bat`、直接运行 `index-translate-proxy.exe` 或运行 `index-translate-proxy menu` 都会打开 TUI。菜单提供后台启动、停止、重启、启用或取消开机启动、静默启动设置、状态检查和上游测试。选择退出只关闭 UI，已经启动的后台代理会继续运行。连接信息中的 API Key 是示例值 `index`，当前本地代理接受任意客户端 API Key。若启动脚本找不到原生 exe，它仍会回退到旧版 Python 服务入口。Windows 图标会嵌入重新构建的 exe，图标源文件位于 `assets/index-translate.ico`。
 
 显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。在 `direct-first` 模式下，代理环境变量也可作为直连失败后的回退路径。
 

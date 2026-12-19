@@ -37,53 +37,195 @@ pub async fn setup(config: AppConfig) -> Result<()> {
 }
 
 pub async fn install(config: AppConfig) -> Result<()> {
-    let path = config.save_default()?;
+    enable_autostart_with_output(&config, true).await
+}
+
+async fn enable_autostart_with_output(config: &AppConfig, output: bool) -> Result<()> {
+    let mut config = config.clone();
+    config.autostart_enabled = true;
+    set_stored_autostart_preferences(&config, true)?;
+    let path = config
+        .config_path()
+        .context("could not determine proxy configuration path")?;
     #[cfg(windows)]
-    install_windows(&path)?;
+    install_windows(&path, config.autostart_silent)?;
     #[cfg(target_os = "linux")]
-    install_systemd(&path)?;
+    install_systemd(&config, &path)?;
     #[cfg(target_os = "macos")]
-    install_launchd(&path)?;
-    println!("Autostart installed with configuration {}", path.display());
-    start_background(&config).await?;
-    Ok(())
+    install_launchd(&path, config.autostart_silent)?;
+    if output {
+        println!("Autostart installed with configuration {}", path.display());
+    }
+    start_background_with_output(&config, output).await
 }
 
 pub async fn enable_autostart(config: &AppConfig) -> Result<()> {
     enable_autostart_with_output(config, true).await
 }
 
-pub async fn enable_autostart_silent(config: &AppConfig) -> Result<()> {
-    enable_autostart_with_output(config, false).await
+fn set_stored_autostart_preferences(config: &AppConfig, enabled: bool) -> Result<()> {
+    let path = config
+        .config_path()
+        .context("could not determine proxy configuration path")?;
+    let mut stored = AppConfig::load(Some(&path))?;
+    stored.autostart_enabled = enabled;
+    stored.autostart_silent = config.autostart_silent;
+    stored.save_default()?;
+    Ok(())
 }
 
-async fn enable_autostart_with_output(config: &AppConfig, output: bool) -> Result<()> {
-    let path = config.save_default()?;
+pub async fn autostart_silent(config: &AppConfig) -> Result<bool> {
     #[cfg(windows)]
-    install_windows(&path)?;
-    #[cfg(target_os = "linux")]
-    install_systemd(&path)?;
-    #[cfg(target_os = "macos")]
-    install_launchd(&path)?;
-    if output {
-        println!("Autostart enabled with configuration {}", path.display());
+    {
+        return match windows_autostart_command()? {
+            Some(command) => Ok(windows_startup_is_silent(&command)),
+            None => Ok(config.autostart_silent),
+        };
     }
-    start_background_with_output(config, output).await
+    #[cfg(target_os = "linux")]
+    {
+        let Some(unit_path) = systemd_unit_path() else {
+            return Ok(config.autostart_silent);
+        };
+        let unit = match std::fs::read_to_string(unit_path) {
+            Ok(unit) => unit,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(config.autostart_silent)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(unit
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("Environment=INDEX_TRANSLATE_AUTOSTART_SILENT=")
+            })
+            .map(|value| value == "1")
+            .unwrap_or(config.autostart_silent))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(plist_path) = launchd_plist_path() else {
+            return Ok(config.autostart_silent);
+        };
+        let plist = match std::fs::read_to_string(plist_path) {
+            Ok(plist) => plist,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(config.autostart_silent)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(plist.contains("<key>ProcessType</key><string>Background</string>"))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Ok(config.autostart_silent)
+    }
 }
 
-pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
-    disable_and_stop_with_output(config, true).await
+pub async fn set_autostart_silent(config: &AppConfig, silent: bool) -> Result<()> {
+    let mut stored = AppConfig::load(config.config_path().as_deref())?;
+    stored.autostart_silent = silent;
+    stored.save_default()?;
+    refresh_autostart(&stored)?;
+    Ok(())
 }
 
-pub async fn disable_and_stop_silent(config: &AppConfig) -> Result<()> {
-    disable_and_stop_with_output(config, false).await
+pub async fn toggle_autostart_silent(config: &AppConfig) -> Result<bool> {
+    let silent = !autostart_silent(config).await?;
+    set_autostart_silent(config, silent).await?;
+    Ok(silent)
+}
+
+fn set_stored_autostart_enabled(config: &AppConfig, enabled: bool) -> Result<()> {
+    let path = config
+        .config_path()
+        .context("could not determine proxy configuration path")?;
+    let mut stored = AppConfig::load(Some(&path))?;
+    stored.autostart_enabled = enabled;
+    stored.save_default()?;
+    Ok(())
+}
+
+pub async fn autostart_enabled(config: &AppConfig) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let enabled = windows_autostart_command()?.is_some();
+        if enabled != config.autostart_enabled {
+            set_stored_autostart_enabled(config, enabled)?;
+        }
+        Ok(enabled)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let enabled = systemd_service_is_enabled()?;
+        if enabled != config.autostart_enabled {
+            set_stored_autostart_enabled(config, enabled)?;
+        }
+        Ok(enabled)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let enabled = launchd_service_is_loaded()
+            .unwrap_or_else(|_| launchd_plist_path().is_some_and(|path| path.exists()));
+        if enabled != config.autostart_enabled {
+            set_stored_autostart_enabled(config, enabled)?;
+        }
+        Ok(enabled)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = config;
+        Ok(false)
+    }
+}
+
+pub async fn toggle_autostart_enabled(config: &AppConfig) -> Result<bool> {
+    let enabled = !autostart_enabled(config).await?;
+    if enabled {
+        set_stored_autostart_preferences(config, true)?;
+        enable_autostart_with_output(config, false).await?;
+    } else {
+        disable_and_stop_with_output(config, false).await?;
+    }
+    Ok(enabled)
+}
+
+pub async fn proxy_running(config: &AppConfig) -> bool {
+    health_check(config).await
+}
+
+fn refresh_autostart(config: &AppConfig) -> Result<()> {
+    #[cfg(windows)]
+    if autostart_is_enabled()? {
+        let config_path = config
+            .config_path()
+            .context("could not determine proxy configuration path")?;
+        install_windows(&config_path, config.autostart_silent)?;
+    }
+    #[cfg(target_os = "linux")]
+    if systemd_service_is_enabled()? {
+        let config_path = config
+            .config_path()
+            .context("could not determine proxy configuration path")?;
+        install_systemd(config, &config_path)?;
+        run_service("systemctl", &["--user", "daemon-reload"])?;
+    }
+    #[cfg(target_os = "macos")]
+    if launchd_plist_path().is_some_and(|path| path.exists()) {
+        let config_path = config
+            .config_path()
+            .context("could not determine proxy configuration path")?;
+        install_launchd(&config_path, config.autostart_silent)?;
+    }
+    Ok(())
 }
 
 async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     #[cfg(windows)]
     uninstall_windows()?;
     #[cfg(target_os = "linux")]
-    if systemd_unit_exists() {
+    if systemd_service_is_enabled()? {
         run_service(
             "systemctl",
             &[
@@ -99,10 +241,15 @@ async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Resul
         uninstall_launchd()?;
     }
     stop_with_output(config, output).await?;
+    set_stored_autostart_enabled(config, false)?;
     if output {
         println!("Autostart disabled and proxy stopped.");
     }
     Ok(())
+}
+
+pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
+    disable_and_stop_with_output(config, true).await
 }
 
 pub async fn start_background(config: &AppConfig) -> Result<()> {
@@ -172,7 +319,7 @@ async fn stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     #[cfg(windows)]
     stop_windows(config).await?;
     #[cfg(target_os = "linux")]
-    if systemd_unit_exists() {
+    if systemd_service_is_enabled()? {
         run_service(
             "systemctl",
             &["--user", "stop", "index-translate-proxy.service"],
@@ -204,7 +351,7 @@ pub async fn uninstall(config: &AppConfig) -> Result<()> {
     #[cfg(windows)]
     uninstall_windows()?;
     #[cfg(target_os = "linux")]
-    if systemd_unit_exists() {
+    if systemd_service_is_enabled()? || systemd_unit_path().is_some_and(|path| path.exists()) {
         run_service(
             "systemctl",
             &[
@@ -220,6 +367,9 @@ pub async fn uninstall(config: &AppConfig) -> Result<()> {
         uninstall_launchd()?;
     }
     stop(config).await?;
+    let mut config = config.clone();
+    config.autostart_enabled = false;
+    config.save_default()?;
     println!("Autostart removed.");
     Ok(())
 }
@@ -563,14 +713,27 @@ fn process_matches_proxy(pid: u32, config_path: &Path) -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_unit_exists() -> bool {
-    directories::BaseDirs::new()
-        .map(|dirs| {
-            dirs.home_dir()
-                .join(".config/systemd/user/index-translate-proxy.service")
-                .exists()
-        })
-        .unwrap_or(false)
+fn systemd_service_is_enabled() -> Result<bool> {
+    let status = Command::new("systemctl")
+        .args([
+            "--user",
+            "is-enabled",
+            "--quiet",
+            "index-translate-proxy.service",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("could not inspect systemd user service")?;
+    Ok(status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_unit_path() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| {
+        dirs.home_dir()
+            .join(".config/systemd/user/index-translate-proxy.service")
+    })
 }
 
 fn format_host(host: &str) -> String {
@@ -597,7 +760,28 @@ fn windows_launcher_path(executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn install_windows(config_path: &Path) -> Result<()> {
+fn autostart_is_enabled() -> Result<bool> {
+    Ok(windows_autostart_command()?.is_some())
+}
+
+#[cfg(windows)]
+fn windows_autostart_command() -> Result<Option<String>> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let run_key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        winreg::enums::KEY_QUERY_VALUE,
+    )?;
+    match run_key.get_value::<String, _>("IndexTranslateProxy") {
+        Ok(command) => Ok(Some(command)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn install_windows(config_path: &Path, silent: bool) -> Result<()> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let run_key = RegKey::predef(HKEY_CURRENT_USER)
@@ -606,27 +790,98 @@ fn install_windows(config_path: &Path) -> Result<()> {
             winreg::enums::KEY_SET_VALUE,
         )
         .context("could not open current-user startup registry key")?;
-    let executable = std::env::current_exe()?;
-    if let Some(launcher) = windows_launcher_path(&executable) {
-        run_key.set_value(
-            "IndexTranslateProxy",
-            &format!(
-                "wscript.exe \"{}\" --config \"{}\"",
-                launcher.display(),
-                config_path.display()
-            ),
-        )?;
-    } else {
-        run_key.set_value(
-            "IndexTranslateProxy",
-            &format!(
-                "\"{}\" serve --config \"{}\"",
-                executable.display(),
-                config_path.display()
-            ),
-        )?;
-    }
+    run_key.set_value(
+        "IndexTranslateProxy",
+        &windows_autostart_startup_command(config_path, silent)?,
+    )?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_autostart_startup_command(config_path: &Path, silent: bool) -> Result<String> {
+    let executable = std::env::current_exe()?;
+    let launcher = windows_launcher_path(&executable)
+        .context("start_hidden.vbs is required to register a Windows startup entry")?;
+    let mode = if silent { "--silent" } else { "--visible" };
+    Ok(format!(
+        "wscript.exe \"{}\" {} --config \"{}\"",
+        launcher.display(),
+        mode,
+        config_path.display()
+    ))
+}
+
+fn windows_startup_mode(command: &str) -> Option<String> {
+    let argument_start = command.to_ascii_lowercase().find("wscript.exe")?;
+    let arguments = command[argument_start + "wscript.exe".len()..]
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    arguments
+        .iter()
+        .find(|argument| **argument == "--silent" || **argument == "--visible")
+        .map(|argument| (*argument).to_owned())
+}
+
+fn windows_startup_is_silent(command: &str) -> bool {
+    if command.to_ascii_lowercase().contains("wscript.exe") {
+        windows_startup_mode(command)
+            .map(|mode| mode == "--silent")
+            .unwrap_or(true)
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{windows_autostart_startup_command, windows_startup_mode};
+    use std::path::Path;
+
+    #[test]
+    fn windows_startup_command_records_visibility_mode() {
+        let config = Path::new(r"C:\Users\test\config.toml");
+        let silent = windows_autostart_startup_command(config, true).unwrap();
+        let visible = windows_autostart_startup_command(config, false).unwrap();
+
+        assert!(silent.contains("--silent"));
+        assert!(visible.contains("--visible"));
+        assert!(silent.contains(r#"--config "C:\Users\test\config.toml""#));
+        assert!(visible.contains(r#"--config "C:\Users\test\config.toml""#));
+        assert_eq!(windows_startup_mode(&silent).as_deref(), Some("--silent"));
+        assert_eq!(windows_startup_mode(&visible).as_deref(), Some("--visible"));
+    }
+
+    #[test]
+    fn startup_mode_ignores_switch_like_text_in_paths() {
+        assert_eq!(
+            windows_startup_mode(
+                r#"wscript.exe "C:\silent\start_hidden.vbs" --visible --config "C:\silent\config.toml""#
+            ),
+            Some("--visible".to_owned())
+        );
+        assert_eq!(
+            windows_startup_mode(
+                r#"wscript.exe "C:\config\start_hidden.vbs" --silent --config "C:\visible\config.toml""#
+            ),
+            Some("--silent".to_owned())
+        );
+    }
+
+    #[test]
+    fn legacy_startup_entries_default_to_silent() {
+        assert_eq!(
+            windows_startup_mode(r#"wscript.exe "C:\start_hidden.vbs" --config "C:\config.toml""#),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_startup_mode_is_case_insensitive() {
+        assert_eq!(
+            windows_startup_mode(r#"WScript.exe "C:\start_hidden.vbs" --visible"#),
+            Some("--visible".to_owned())
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -663,9 +918,12 @@ async fn stop_windows(config: &AppConfig) -> Result<()> {
     let ps = format!(
         "{launcher_filter} $p=Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{exe_text}' -and $_.CommandLine -match ' serve( |$)' -and {command_line_config_filter} }}; $p | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
     );
-    let result = Command::new("powershell")
+    let result = tokio::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
+        .await
         .context("could not locate proxy process with PowerShell")?;
     if !result.success() && !health_check(config).await {
         return Ok(());
@@ -700,7 +958,7 @@ fn uninstall_windows() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_systemd(config_path: &Path) -> Result<()> {
+fn install_systemd(config: &AppConfig, config_path: &Path) -> Result<()> {
     let unit_dir = directories::BaseDirs::new()
         .context("could not find home directory")?
         .home_dir()
@@ -708,11 +966,13 @@ fn install_systemd(config_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&unit_dir)?;
     let executable = std::env::current_exe()?;
     let unit = format!(
-        "[Unit]\nDescription=Index-Translate Local Proxy\n\n[Service]\nType=simple\nExecStart=\"{}\" serve --config=\"{}\"\nWorkingDirectory=\"{}\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Index-Translate Local Proxy\n\n[Service]\nType=simple\nEnvironment=INDEX_TRANSLATE_AUTOSTART_SILENT={}\nExecStart=\"{}\" serve --config=\"{}\"\nWorkingDirectory=\"{}\"\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
+        if config.autostart_silent { 1 } else { 0 },
         executable.display(), config_path.display(), executable.parent().unwrap_or(Path::new(".")).display()
     );
     std::fs::write(unit_dir.join("index-translate-proxy.service"), unit)?;
     run_service("systemctl", &["--user", "daemon-reload"])?;
+    set_stored_autostart_preferences(config, true)?;
     run_service(
         "systemctl",
         &["--user", "enable", "--now", "index-translate-proxy.service"],
@@ -732,7 +992,7 @@ fn run_service(program: &str, args: &[&str]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn install_launchd(config_path: &Path) -> Result<()> {
+fn install_launchd(config_path: &Path, silent: bool) -> Result<()> {
     let home = directories::BaseDirs::new()
         .context("could not find home directory")?
         .home_dir()
@@ -744,12 +1004,21 @@ fn install_launchd(config_path: &Path) -> Result<()> {
     let domain = launchd_domain()?;
     let plist = dir.join(format!("{label}.plist"));
     let body = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>--config</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string></dict></plist>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>--config</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string><key>ProcessType</key><string>{}</string></dict></plist>",
         xml_escape(&executable.to_string_lossy()), xml_escape(&config_path.to_string_lossy()),
         xml_escape(&home.join("Library/Logs/IndexTranslateProxy.out.log").to_string_lossy()),
-        xml_escape(&home.join("Library/Logs/IndexTranslateProxy.err.log").to_string_lossy())
+        xml_escape(&home.join("Library/Logs/IndexTranslateProxy.err.log").to_string_lossy()),
+        if silent { "Background" } else { "Interactive" }
     );
     std::fs::write(&plist, body)?;
+    if let Ok(loaded) = Command::new("launchctl")
+        .args(["print", &format!("{domain}/{label}")])
+        .status()
+    {
+        if loaded.success() {
+            stop_launchd()?;
+        }
+    }
     run_service(
         "launchctl",
         &[
@@ -790,6 +1059,18 @@ fn launchd_domain() -> Result<String> {
         anyhow::bail!("current user ID is invalid")
     }
     Ok(format!("gui/{uid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_service_is_loaded() -> Result<bool> {
+    let service = format!("{}/com.index.translate.proxy", launchd_domain()?);
+    Ok(Command::new("launchctl")
+        .args(["print", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("could not inspect launchd service")?
+        .success())
 }
 
 #[cfg(target_os = "macos")]

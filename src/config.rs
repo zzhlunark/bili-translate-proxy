@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub upstream_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
     pub log_file: Option<PathBuf>,
+    pub autostart_silent: bool,
+    pub autostart_enabled: bool,
     #[serde(skip)]
     pub config_file: Option<PathBuf>,
 }
@@ -63,6 +65,8 @@ impl Default for AppConfig {
             upstream_timeout_secs: 180,
             stream_idle_timeout_secs: 45,
             log_file: None,
+            autostart_silent: true,
+            autostart_enabled: false,
             config_file: None,
         }
     }
