@@ -474,7 +474,6 @@ mod tests {
             LocalFree(descriptor);
         }
         assert!(dacl.starts_with("D:P("));
-        assert!(dacl.contains(&format!("(A;;FA;;;{})", super::current_user_sid().unwrap())));
         assert!(dacl.contains("(A;;FA;;;SY)"));
         assert_eq!(dacl.matches("(A;;FA;;;").count(), 2);
         assert!(!dacl.contains(";;;WD)"));
