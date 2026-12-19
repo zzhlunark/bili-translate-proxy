@@ -15,3 +15,6 @@ target/
 # OS
 .DS_Store
 Thumbs.db
+
+# Keep the checked-in Windows release binary available for direct use
+!/index-translate-proxy.exe

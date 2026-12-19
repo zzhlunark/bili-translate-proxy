@@ -49,6 +49,102 @@ pub async fn install(config: AppConfig) -> Result<()> {
     Ok(())
 }
 
+pub async fn enable_autostart(config: &AppConfig) -> Result<()> {
+    let path = config.save_default()?;
+    #[cfg(windows)]
+    install_windows(&path)?;
+    #[cfg(target_os = "linux")]
+    install_systemd(&path)?;
+    #[cfg(target_os = "macos")]
+    install_launchd(&path)?;
+    println!("Autostart enabled with configuration {}", path.display());
+    start_background(config).await
+}
+
+pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
+    #[cfg(windows)]
+    uninstall_windows()?;
+    #[cfg(target_os = "linux")]
+    if systemd_unit_exists() {
+        run_service(
+            "systemctl",
+            &[
+                "--user",
+                "disable",
+                "--now",
+                "index-translate-proxy.service",
+            ],
+        )?;
+    }
+    #[cfg(target_os = "macos")]
+    if launchd_plist_path().is_some_and(|path| path.exists()) {
+        uninstall_launchd()?;
+    }
+    stop(config).await?;
+    println!("Autostart disabled and proxy stopped.");
+    Ok(())
+}
+
+pub async fn menu(config: &AppConfig) -> Result<()> {
+    use std::io::{self, Write};
+
+    loop {
+        println!();
+        println!("============================================================");
+        println!("  Index-Translate Proxy");
+        println!("============================================================");
+        println!("  1  Start in background");
+        println!("  2  Stop proxy");
+        println!("  3  Restart proxy");
+        println!("  4  Enable start on login");
+        println!("  5  Disable start on login and stop");
+        println!("  6  Show status");
+        println!("  7  Test upstream");
+        println!("  0  Exit menu");
+        print!("Select an option: ");
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 {
+            println!();
+            println!("Menu closed. Any running proxy remains active.");
+            return Ok(());
+        }
+        let result = match input.trim() {
+            "1" | "start" => start_background(config).await,
+            "2" | "stop" => stop(config).await,
+            "3" | "restart" => {
+                let _ = stop(config).await;
+                start_background(config).await
+            }
+            "4" | "enable" => enable_autostart(config).await,
+            "5" | "disable" => disable_and_stop(config).await,
+            "6" | "status" => status(config).await,
+            "7" | "test" => crate::upstream::self_test(config).await,
+            "0" | "q" | "quit" | "exit" => {
+                println!("Menu closed. Any running proxy remains active.");
+                return Ok(());
+            }
+            _ => {
+                println!("Invalid option. Choose a number from 0 to 7.");
+                continue;
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("Command failed: {error}");
+        }
+        println!();
+        print!("Press Enter to return to the menu...");
+        io::stdout().flush()?;
+        input.clear();
+        if io::stdin().read_line(&mut input)? == 0 {
+            println!();
+            println!("Menu closed. Any running proxy remains active.");
+            return Ok(());
+        }
+    }
+}
+
 pub async fn start_background(config: &AppConfig) -> Result<()> {
     if health_check(config).await {
         println!("Proxy is already running on port {}.", config.port);

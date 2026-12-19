@@ -56,10 +56,18 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve,
+    /// Open the interactive console menu. Exiting the menu leaves the proxy running.
+    Menu,
+    /// Start the proxy in the background without changing autostart settings.
+    Start,
     Test,
     Setup,
+    /// Enable login startup and start the proxy.
+    Enable,
     Install,
     Stop,
+    /// Disable login startup and stop the proxy.
+    Disable,
     Uninstall,
     Status,
     Restart,
@@ -75,10 +83,14 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|command| match command {
             Command::Serve => Command::Serve,
+            Command::Menu => Command::Menu,
+            Command::Start => Command::Start,
             Command::Test => Command::Test,
             Command::Setup => Command::Setup,
+            Command::Enable => Command::Enable,
             Command::Install => Command::Install,
             Command::Stop => Command::Stop,
+            Command::Disable => Command::Disable,
             Command::Uninstall => Command::Uninstall,
             Command::Status => Command::Status,
             Command::Restart => Command::Restart,
@@ -90,10 +102,14 @@ async fn main() -> Result<()> {
 
     match command {
         Command::Serve => server::run(config).await,
+        Command::Menu => lifecycle::menu(&config).await,
+        Command::Start => lifecycle::start_background(&config).await,
         Command::Test => upstream::self_test(&config).await,
         Command::Setup => lifecycle::setup(config).await,
+        Command::Enable => lifecycle::enable_autostart(&config).await,
         Command::Install => lifecycle::install(config).await,
         Command::Stop => lifecycle::stop(&config).await,
+        Command::Disable => lifecycle::disable_and_stop(&config).await,
         Command::Uninstall => lifecycle::uninstall(&config).await,
         Command::Status => lifecycle::status(&config).await,
         Command::Restart => {

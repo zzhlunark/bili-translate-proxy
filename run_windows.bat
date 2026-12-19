@@ -1,8 +1,7 @@
 @echo off
 REM ============================================================
-REM  Index-Translate local proxy - console launcher (debug view)
-REM  Double-click to run in a visible window (Ctrl+C to stop).
-REM  For silent/background use run_silent.bat instead.
+REM  Index-Translate local proxy - interactive console menu
+REM  Choose start, stop, restart, autostart, status or exit.
 REM ============================================================
 SETLOCAL
 SET SCRIPT_DIR=%~dp0
@@ -19,22 +18,12 @@ IF ERRORLEVEL 1 SET PYEXE=python
 %PYEXE% --version >nul 2>&1
 IF ERRORLEVEL 1 GOTO NOPYTHON
 
-echo Starting translation proxy (Ctrl+C to stop)...
-echo.
 %PYEXE% proxy.py serve %*
-echo.
-echo Proxy stopped.
-pause
 ENDLOCAL
 GOTO :EOF
 
 :NATIVE
-echo Starting translation proxy (Ctrl+C to stop)...
-echo.
-"%NATIVEEXE%" serve %*
-echo.
-echo Proxy stopped.
-pause
+"%NATIVEEXE%" menu %*
 ENDLOCAL
 GOTO :EOF
 

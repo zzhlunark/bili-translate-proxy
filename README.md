@@ -2,7 +2,7 @@
 
 把 Bilibili 免费的 [Index-Translate API](https://index-translate.bilibili.com/) 包装为 OpenAI 兼容服务，供陪读蛙、沉浸式翻译和其他兼容客户端调用。
 
-项目正在迁移到 Rust 原生程序。原生程序打包后无需预装 Python、Rust 或第三方运行库。当前仓库包含 Rust 新实现和旧版 Python 实现。此工作分支尚未发布经过验证的 Windows、Linux、macOS 安装包，因此现在从源码运行 Rust 版需要安装 Rust 工具链。现有 Python 入口和启动脚本仍运行旧实现，需要 Python 3.8 或更高版本。
+项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。当前仓库仍保留旧版 Python 实现作为兼容回退路径。Linux 和 macOS 需要在对应平台构建原生程序。
 
 ## 功能
 
@@ -17,28 +17,34 @@
 
 ### 目标发行包
 
-计划中的发行包会包含原生可执行程序和 Windows 启动脚本，用户无需安装 Python 或 Rust。此工作分支还没有生成经过验证的安装包。
+仓库根目录已经包含 Windows x64 原生可执行程序和启动脚本，用户无需安装 Python 或 Rust。
 
 当前 `setup.bat`、`run_windows.bat`、`install_autostart.bat`、`stop_proxy.bat` 和 `uninstall.bat` 会优先使用同目录的原生程序，也保留 Python 旧实现作为回退路径。
 
-### 从源码构建和运行
+### 直接运行仓库内的 Windows 版本
 
-安装 Rust stable 工具链后，在项目目录执行：
+如果使用仓库内的 Windows x64 程序，在项目目录直接执行：
+
+```powershell
+.\index-translate-proxy.exe menu
+```
+
+如果要从源码重新构建，才需要 Rust stable 工具链：
 
 ```powershell
 cargo build --release
-.\target\release\index-translate-proxy.exe serve
+.\target\release\index-translate-proxy.exe menu
 ```
 
 命令行参数示例：
 
 ```powershell
-.\target\release\index-translate-proxy.exe serve --port 8080 --host 127.0.0.1 --model Index-Translate-35B-A3B
+.\index-translate-proxy.exe menu
 ```
 
 ## macOS 和 Linux
 
-原生程序支持 `serve`、`test`、`setup`、`install`、`stop` 和 `uninstall` 命令。跨平台发行包和各平台生命周期命令仍需在对应系统上构建、安装和验证。在获得对应平台验证的发行包之前，不应把 Rust 源码目录视为即开即用的安装包。
+原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`install`、`stop`、`disable` 和 `uninstall` 命令。跨平台发行包和各平台生命周期命令仍需在对应系统上构建、安装和验证。在获得对应平台验证的发行包之前，不应把 Rust 源码目录视为即开即用的安装包。
 
 Linux 的 systemd 用户服务和 macOS 的 launchd 配置由 `install` 管理。也可以在前台运行 `serve`。从源码构建的命令为：
 
@@ -67,10 +73,14 @@ cargo build --release
 
 ```text
 index-translate-proxy [serve] [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...] [--proxy-mode direct-first|proxy-only|direct-only] [--max-aggregate-requests N] [--max-buffer-memory-bytes BYTES]
+index-translate-proxy menu
+index-translate-proxy start
 index-translate-proxy test
 index-translate-proxy setup
+index-translate-proxy enable
 index-translate-proxy install
 index-translate-proxy stop
+index-translate-proxy disable
 index-translate-proxy uninstall
 index-translate-proxy status
 index-translate-proxy restart
@@ -78,6 +88,21 @@ index-translate-proxy doctor
 ```
 
 `serve` 是默认命令。`--host` 默认为 `127.0.0.1`，端口默认为 `8080`，上游模型默认为 `Index-Translate-35B-A3B`，API 地址默认为 `https://index-translate.bilibili.com/v1`。将 host 设为 `0.0.0.0` 会监听局域网接口，只应在可信网络中使用。
+
+Windows 下推荐使用 CLI 管理后台服务。`start` 会在后台启动代理，不创建控制台窗口，不修改开机启动设置。`stop` 会停止当前配置对应的后台代理。`restart` 会先停止再以后台方式启动代理。`enable` 会注册当前用户登录时自动启动，并立即启动后台代理。`disable` 会取消当前用户的开机启动并停止代理。`status` 可以检查代理是否正在运行。
+
+```powershell
+.\index-translate-proxy.exe start
+.\index-translate-proxy.exe status
+.\index-translate-proxy.exe restart
+.\index-translate-proxy.exe stop
+.\index-translate-proxy.exe enable
+.\index-translate-proxy.exe disable
+```
+
+原生 Windows 后台入口使用隐藏启动器并监督代理进程，正常运行时不会占用任务栏。只有执行 CLI 管理命令时才会在当前终端显示输出。
+
+双击 `run_windows.bat` 或运行 `index-translate-proxy menu` 会打开常驻 CLI 菜单。菜单提供后台启动、停止、重启、启用或取消开机启动、状态检查和上游测试。选择退出只关闭菜单窗口，已经启动的后台代理会继续运行。
 
 显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。在 `direct-first` 模式下，代理环境变量也可作为直连失败后的回退路径。
 
@@ -108,7 +133,7 @@ max_buffer_memory_bytes = 201326592
 python proxy.py serve [--port 8080] [--host 127.0.0.1] [--model ...] [--api-base ...] [--upstream-proxy ...]
 ```
 
-它依赖 Python 3.8 或更高版本。原生程序包不依赖 Python，但当前仓库还没有经过跨平台验证的发行包。
+它依赖 Python 3.8 或更高版本。仓库内 Windows x64 原生程序不依赖 Python。
 
 ## HTTP 接口
 
@@ -161,7 +186,7 @@ cargo build --release
 真实上游连通性检查需要网络访问 Bilibili API：
 
 ```powershell
-.\target\release\index-translate-proxy.exe test
+.\index-translate-proxy.exe test
 ```
 
 ## 隐私
