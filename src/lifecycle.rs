@@ -50,6 +50,14 @@ pub async fn install(config: AppConfig) -> Result<()> {
 }
 
 pub async fn enable_autostart(config: &AppConfig) -> Result<()> {
+    enable_autostart_with_output(config, true).await
+}
+
+pub async fn enable_autostart_silent(config: &AppConfig) -> Result<()> {
+    enable_autostart_with_output(config, false).await
+}
+
+async fn enable_autostart_with_output(config: &AppConfig, output: bool) -> Result<()> {
     let path = config.save_default()?;
     #[cfg(windows)]
     install_windows(&path)?;
@@ -57,11 +65,21 @@ pub async fn enable_autostart(config: &AppConfig) -> Result<()> {
     install_systemd(&path)?;
     #[cfg(target_os = "macos")]
     install_launchd(&path)?;
-    println!("Autostart enabled with configuration {}", path.display());
-    start_background(config).await
+    if output {
+        println!("Autostart enabled with configuration {}", path.display());
+    }
+    start_background_with_output(config, output).await
 }
 
 pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
+    disable_and_stop_with_output(config, true).await
+}
+
+pub async fn disable_and_stop_silent(config: &AppConfig) -> Result<()> {
+    disable_and_stop_with_output(config, false).await
+}
+
+async fn disable_and_stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     #[cfg(windows)]
     uninstall_windows()?;
     #[cfg(target_os = "linux")]
@@ -80,74 +98,26 @@ pub async fn disable_and_stop(config: &AppConfig) -> Result<()> {
     if launchd_plist_path().is_some_and(|path| path.exists()) {
         uninstall_launchd()?;
     }
-    stop(config).await?;
-    println!("Autostart disabled and proxy stopped.");
+    stop_with_output(config, output).await?;
+    if output {
+        println!("Autostart disabled and proxy stopped.");
+    }
     Ok(())
 }
 
-pub async fn menu(config: &AppConfig) -> Result<()> {
-    use std::io::{self, Write};
-
-    loop {
-        println!();
-        println!("============================================================");
-        println!("  Index-Translate Proxy");
-        println!("============================================================");
-        println!("  1  Start in background");
-        println!("  2  Stop proxy");
-        println!("  3  Restart proxy");
-        println!("  4  Enable start on login");
-        println!("  5  Disable start on login and stop");
-        println!("  6  Show status");
-        println!("  7  Test upstream");
-        println!("  0  Exit menu");
-        print!("Select an option: ");
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input)? == 0 {
-            println!();
-            println!("Menu closed. Any running proxy remains active.");
-            return Ok(());
-        }
-        let result = match input.trim() {
-            "1" | "start" => start_background(config).await,
-            "2" | "stop" => stop(config).await,
-            "3" | "restart" => {
-                let _ = stop(config).await;
-                start_background(config).await
-            }
-            "4" | "enable" => enable_autostart(config).await,
-            "5" | "disable" => disable_and_stop(config).await,
-            "6" | "status" => status(config).await,
-            "7" | "test" => crate::upstream::self_test(config).await,
-            "0" | "q" | "quit" | "exit" => {
-                println!("Menu closed. Any running proxy remains active.");
-                return Ok(());
-            }
-            _ => {
-                println!("Invalid option. Choose a number from 0 to 7.");
-                continue;
-            }
-        };
-        if let Err(error) = result {
-            eprintln!("Command failed: {error}");
-        }
-        println!();
-        print!("Press Enter to return to the menu...");
-        io::stdout().flush()?;
-        input.clear();
-        if io::stdin().read_line(&mut input)? == 0 {
-            println!();
-            println!("Menu closed. Any running proxy remains active.");
-            return Ok(());
-        }
-    }
+pub async fn start_background(config: &AppConfig) -> Result<()> {
+    start_background_with_output(config, true).await
 }
 
-pub async fn start_background(config: &AppConfig) -> Result<()> {
+pub async fn start_background_silent(config: &AppConfig) -> Result<()> {
+    start_background_with_output(config, false).await
+}
+
+async fn start_background_with_output(config: &AppConfig, output: bool) -> Result<()> {
     if health_check(config).await {
-        println!("Proxy is already running on port {}.", config.port);
+        if output {
+            println!("Proxy is already running on port {}.", config.port);
+        }
         return Ok(());
     }
     let executable = std::env::current_exe().context("could not locate proxy executable")?;
@@ -191,6 +161,14 @@ pub async fn start_background(config: &AppConfig) -> Result<()> {
 }
 
 pub async fn stop(config: &AppConfig) -> Result<()> {
+    stop_with_output(config, true).await
+}
+
+pub async fn stop_silent(config: &AppConfig) -> Result<()> {
+    stop_with_output(config, false).await
+}
+
+async fn stop_with_output(config: &AppConfig, output: bool) -> Result<()> {
     #[cfg(windows)]
     stop_windows(config).await?;
     #[cfg(target_os = "linux")]
@@ -202,7 +180,7 @@ pub async fn stop(config: &AppConfig) -> Result<()> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     if health_check(config).await {
-        stop_pid_file(config).await?;
+        stop_pid_file(config, output).await?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -210,13 +188,15 @@ pub async fn stop(config: &AppConfig) -> Result<()> {
             stop_launchd()?;
         }
         if health_check(config).await {
-            stop_pid_file(config).await?;
+            stop_pid_file(config, output).await?;
         }
     }
     if health_check(config).await {
         anyhow::bail!("proxy is still responding after stop")
     }
-    println!("Proxy stopped.");
+    if output {
+        println!("Proxy stopped.");
+    }
     Ok(())
 }
 
@@ -245,10 +225,22 @@ pub async fn uninstall(config: &AppConfig) -> Result<()> {
 }
 
 pub async fn status(config: &AppConfig) -> Result<()> {
+    status_with_output(config, true).await
+}
+
+pub async fn status_silent(config: &AppConfig) -> Result<()> {
+    status_with_output(config, false).await
+}
+
+async fn status_with_output(config: &AppConfig, output: bool) -> Result<()> {
     if health_check(config).await {
-        println!("Proxy is ready at http://127.0.0.1:{}/healthz", config.port);
+        if output {
+            println!("Proxy is ready at http://127.0.0.1:{}/healthz", config.port);
+        }
     } else {
-        println!("Proxy is not responding on port {}.", config.port);
+        if output {
+            println!("Proxy is not responding on port {}.", config.port);
+        }
         anyhow::bail!("proxy is not running");
     }
     Ok(())
@@ -286,14 +278,16 @@ async fn health_check(config: &AppConfig) -> bool {
 }
 
 #[cfg(unix)]
-async fn stop_pid_file(config: &AppConfig) -> Result<()> {
+async fn stop_pid_file(config: &AppConfig, output: bool) -> Result<()> {
     let path = config
         .pid_file_path()
         .context("could not determine proxy PID file")?;
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            println!("Proxy is not running.");
+            if output {
+                println!("Proxy is not running.");
+            }
             return Ok(());
         }
         Err(error) => return Err(error).context("could not read proxy PID file"),
@@ -315,7 +309,9 @@ async fn stop_pid_file(config: &AppConfig) -> Result<()> {
     if !process_matches_proxy(pid, Path::new(&expected_config))? {
         if !health_check(config).await {
             let _ = std::fs::remove_file(path);
-            println!("Proxy is not running.");
+            if output {
+                println!("Proxy is not running.");
+            }
             return Ok(());
         }
         anyhow::bail!("PID file does not identify the proxy process for this configuration")

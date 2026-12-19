@@ -1,6 +1,7 @@
 mod config;
 mod lifecycle;
 mod server;
+mod tui;
 mod upstream;
 
 use anyhow::Result;
@@ -56,7 +57,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve,
-    /// Open the interactive console menu. Exiting the menu leaves the proxy running.
+    /// Open the interactive terminal UI. Exiting leaves the proxy running.
     Menu,
     /// Start the proxy in the background without changing autostart settings.
     Start,
@@ -76,7 +77,6 @@ enum Command {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    init_logging();
     let cli = Cli::parse();
     let command = cli
         .command
@@ -96,13 +96,22 @@ async fn main() -> Result<()> {
             Command::Restart => Command::Restart,
             Command::Doctor => Command::Doctor,
         })
-        .unwrap_or(Command::Serve);
+        .unwrap_or(Command::Menu);
+    if matches!(&command, Command::Menu)
+        && (!std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || !std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    {
+        anyhow::bail!("the interactive menu requires an attached terminal");
+    }
+    if !matches!(&command, Command::Menu) {
+        init_logging();
+    }
     let mut config = AppConfig::load(cli.config.as_deref())?;
     config.apply_cli(&cli);
 
     match command {
         Command::Serve => server::run(config).await,
-        Command::Menu => lifecycle::menu(&config).await,
+        Command::Menu => tui::run(&config).await,
         Command::Start => lifecycle::start_background(&config).await,
         Command::Test => upstream::self_test(&config).await,
         Command::Setup => lifecycle::setup(config).await,

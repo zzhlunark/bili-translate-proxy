@@ -328,7 +328,17 @@ fn should_fallback_status(status: StatusCode) -> bool {
 }
 
 pub async fn self_test(config: &AppConfig) -> Result<()> {
-    println!("Testing upstream reachability for {} ...", config.api_base);
+    self_test_with_output(config, true).await
+}
+
+pub async fn self_test_silent(config: &AppConfig) -> Result<()> {
+    self_test_with_output(config, false).await
+}
+
+async fn self_test_with_output(config: &AppConfig, output: bool) -> Result<()> {
+    if output {
+        println!("Testing upstream reachability for {} ...", config.api_base);
+    }
     let upstream = Upstream::new(Arc::new(config.clone()))?;
     let body = json!({
         "model": config.model,
@@ -356,8 +366,10 @@ pub async fn self_test(config: &AppConfig) -> Result<()> {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(120).collect());
-    println!("  OK -> {text}");
-    println!("RESULT: PASS");
+    if output {
+        println!("  OK -> {text}");
+        println!("RESULT: PASS");
+    }
     Ok(())
 }
 

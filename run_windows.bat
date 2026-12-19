@@ -1,7 +1,7 @@
 @echo off
 REM ============================================================
-REM  Index-Translate local proxy - interactive console menu
-REM  Choose start, stop, restart, autostart, status or exit.
+REM  Index-Translate local proxy - interactive TUI
+REM  Use the native executable for the full management interface.
 REM ============================================================
 SETLOCAL
 SET SCRIPT_DIR=%~dp0
@@ -16,7 +16,7 @@ SET PYEXE=py
 %PYEXE% --version >nul 2>&1
 IF ERRORLEVEL 1 SET PYEXE=python
 %PYEXE% --version >nul 2>&1
-IF ERRORLEVEL 1 GOTO NOPYTHON
+IF ERRORLEVEL 1 GOTO NO_RUNTIME
 
 %PYEXE% proxy.py serve %*
 ENDLOCAL
@@ -27,9 +27,8 @@ GOTO :EOF
 ENDLOCAL
 GOTO :EOF
 
-:NOPYTHON
-echo [ERROR] Python not found. Install Python 3.8+ with "Add to PATH".
-echo Download: https://www.python.org/downloads/
-pause
+:NO_RUNTIME
+echo [ERROR] Native executable and Python runtime were not found.
+echo Download the Windows release to use the TUI, or install Python 3.8+ for legacy mode.
 ENDLOCAL
 EXIT /B 1

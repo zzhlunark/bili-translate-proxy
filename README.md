@@ -26,14 +26,16 @@
 如果使用仓库内的 Windows x64 程序，在项目目录直接执行：
 
 ```powershell
-.\index-translate-proxy.exe menu
+.\index-translate-proxy.exe
 ```
+
+程序默认进入 TUI。使用方向键或 `j`/`k` 移动，按 Enter 执行，按 `1`–`8` 使用快捷键，按 `q`、Esc 或 Ctrl+C 退出。后台操作完成后才可以退出，已启动的代理会在 TUI 退出后继续运行。
 
 如果要从源码重新构建，才需要 Rust stable 工具链：
 
 ```powershell
 cargo build --release
-.\target\release\index-translate-proxy.exe menu
+.\target\release\index-translate-proxy.exe
 ```
 
 命令行参数示例：
@@ -102,7 +104,7 @@ Windows 下推荐使用 CLI 管理后台服务。`start` 会在后台启动代�
 
 原生 Windows 后台入口使用隐藏启动器并监督代理进程，正常运行时不会占用任务栏。只有执行 CLI 管理命令时才会在当前终端显示输出。
 
-双击 `run_windows.bat` 或运行 `index-translate-proxy menu` 会打开常驻 CLI 菜单。菜单提供后台启动、停止、重启、启用或取消开机启动、状态检查和上游测试。选择退出只关闭菜单窗口，已经启动的后台代理会继续运行。
+双击 `run_windows.bat`、直接运行 `index-translate-proxy.exe` 或运行 `index-translate-proxy menu` 都会打开 TUI。菜单提供后台启动、停止、重启、启用或取消开机启动、状态检查和上游测试。选择退出只关闭 UI，已经启动的后台代理会继续运行。若启动脚本找不到原生 exe，它仍会回退到旧版 Python 服务入口。
 
 显式代理可通过 `--upstream-proxy http://127.0.0.1:7890` 或环境变量 `INDEX_TRANSLATE_UPSTREAM_PROXY` 指定。在 `direct-first` 模式下，代理环境变量也可作为直连失败后的回退路径。
 
