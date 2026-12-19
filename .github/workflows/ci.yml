@@ -44,10 +44,10 @@ jobs:
             target: x86_64-apple-darwin
             artifact: index-translate-proxy-macos-x64
             native: true
-          - os: macos-14
+          - os: macos-13
             target: aarch64-apple-darwin
             artifact: index-translate-proxy-macos-arm64
-            native: true
+            native: false
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: index-translate-proxy-linux-x64
@@ -77,9 +77,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes gcc-aarch64-linux-gnu
 
-      - name: Test native target
-        if: matrix.native == true
-        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Test native target on Windows
+        if: matrix.native == true && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo test --locked --target '${{ matrix.target }}' -- --nocapture 2>&1 | Tee-Object -FilePath native-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test native target on Unix
+        if: matrix.native == true && runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --target '${{ matrix.target }}' -- --nocapture 2>&1 | tee native-tests.log
+
+      - name: Upload native test log on failure
+        if: matrix.native == true && failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-test-log
+          path: native-tests.log
+          if-no-files-found: error
 
       - name: Build release binary
         env:

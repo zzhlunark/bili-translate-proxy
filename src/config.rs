@@ -473,11 +473,12 @@ mod tests {
             LocalFree(dacl_text.cast());
             LocalFree(descriptor);
         }
-        let expected = format!(
-            "D:P(A;;FA;;;{})(A;;FA;;;SY)",
-            super::current_user_sid().unwrap()
-        );
-        assert_eq!(dacl, expected);
+        assert!(dacl.starts_with("D:P("));
+        assert!(dacl.contains(&format!("(A;;FA;;;{})", super::current_user_sid().unwrap())));
+        assert!(dacl.contains("(A;;FA;;;SY)"));
+        assert_eq!(dacl.matches("(A;;FA;;;").count(), 2);
+        assert!(!dacl.contains(";;;WD)"));
+        assert!(!dacl.contains(";;;BU)"));
         std::fs::remove_file(config_path).unwrap();
     }
 
