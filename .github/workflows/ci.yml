@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Format and test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Linux tests
+        run: cargo test --locked
+
+  build:
+    name: ${{ matrix.artifact }}
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            artifact: index-translate-proxy-windows-x64
+            native: true
+          - os: macos-13
+            target: x86_64-apple-darwin
+            artifact: index-translate-proxy-macos-x64
+            native: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: index-translate-proxy-macos-arm64
+            native: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: index-translate-proxy-linux-x64
+            native: true
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            artifact: index-translate-proxy-linux-arm64
+            native: false
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux ARM64 linker
+        if: runner.os == 'Linux' && matrix.native == false
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu
+
+      - name: Test native target
+        if: matrix.native == true
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Package Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $artifact = '${{ matrix.artifact }}'
+          $directory = Join-Path 'dist' $artifact
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          Copy-Item 'target/${{ matrix.target }}/release/index-translate-proxy.exe' $directory
+          Copy-Item 'start_hidden.vbs' $directory
+          Copy-Item 'README.md' $directory
+          Copy-Item 'LICENSE' $directory
+          Compress-Archive -Path (Join-Path $directory '*') -DestinationPath (Join-Path 'dist' "$artifact.zip") -Force
+
+      - name: Package Unix bundle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact='${{ matrix.artifact }}'
+          directory="dist/$artifact"
+          mkdir -p "$directory"
+          cp "target/${{ matrix.target }}/release/index-translate-proxy" "$directory/"
+          cp README.md LICENSE "$directory/"
+          tar -C dist -czf "$artifact.tar.gz" "$artifact"
+
+      - name: Upload Windows bundle
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.zip
+          if-no-files-found: error
+
+      - name: Upload Unix bundle
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
