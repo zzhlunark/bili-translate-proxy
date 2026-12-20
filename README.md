@@ -50,7 +50,15 @@ cargo build --release
 
 原生程序支持 `serve`、`start`、`test`、`setup`、`enable`、`stop`、`disable`、`status`、`restart` 和 `doctor` 命令。各平台 Release 包由版本标签触发构建，当前 v0.2.0 已发布的附件仍只有 Windows x64。Linux ARM64 包使用 glibc 目标，适用于与构建环境兼容的 Linux 发行版。
 
-Linux 的 systemd 用户服务和 macOS 的 launchd 配置由 `enable` 管理。也可以在前台运行 `serve`。从源码构建的命令为：
+Release 附件同时提供平台专用的原生可执行文件和完整压缩包。下载与当前系统和处理器架构匹配的原生单文件，赋予可执行权限后运行即可进入中文 TUI。Linux ARM64 目前按 glibc 构建。
+
+下一次多平台正式 Release 发布后，也可以使用一行命令安装并立即启动 TUI。当前 v0.2.0 尚未包含这些 Unix 附件。脚本会识别 macOS/Linux 与 CPU 架构，把程序安装到 `~/.local/bin/index-translate-proxy`。需要固定版本时，设置 `INDEX_TRANSLATE_VERSION`，例如 `v0.3.0`。脚本运行需要系统自带的 `curl`。
+
+```bash
+curl -fsSL https://github.com/zzhlunark/bili-translate-proxy/releases/latest/download/install.sh | sh
+```
+
+安装到固定目录后，可以在 TUI 中启用登录自启动。Linux 的 systemd 用户服务和 macOS 的 launchd 配置都会引用该安装路径。也可以在前台运行 `serve`。从源码构建的命令为：
 
 ```bash
 cargo build --release
