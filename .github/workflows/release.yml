@@ -173,4 +173,14 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }}" --generate-notes
+        run: |
+          cat > release-notes.md <<'EOF'
+          本次为一次小更新，新增 macOS 与 Linux 的单文件 TUI 程序和一行安装命令。
+
+          Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 与 Linux ARM64 均提供独立下载包。Linux ARM64 使用 glibc 构建。
+
+          macOS 和 Linux 用户可以下载对应架构的单文件直接启动，也可以运行安装脚本将程序放入用户目录并立即打开 TUI。
+
+          已完成的中文 TUI、后台代理、登录自启动和 OpenAI 兼容接口继续可用。
+          EOF
+          gh release create "${{ github.ref_name }}" dist/* --title "v0.2.1 · 多平台单文件与一键安装" --notes-file release-notes.md
