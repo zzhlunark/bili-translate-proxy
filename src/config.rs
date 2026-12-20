@@ -179,6 +179,7 @@ impl AppConfig {
                 .with_context(|| format!("could not write {}", temporary_path.display()))?;
             file.sync_all()
                 .with_context(|| format!("could not flush {}", temporary_path.display()))?;
+            drop(file);
             replace_file(&temporary_path, &path)?;
             Ok(())
         })();

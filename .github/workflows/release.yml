@@ -125,12 +125,12 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG//[^A-Za-z0-9._-]/-}"
           artifact='${{ matrix.artifact }}'
-          directory="dist/$artifact"
+          directory="$RUNNER_TEMP/package/$artifact"
           archive="dist/$artifact-$version.tar.gz"
           mkdir -p "$directory"
           cp "target/${{ matrix.target }}/release/index-translate-proxy" "$directory/"
           cp README.md LICENSE "$directory/"
-          tar -C dist -czf "$archive" "$artifact"
+          tar -C "$RUNNER_TEMP/package" -czf "$archive" "$artifact"
 
       - name: Upload Windows release package
         if: runner.os == 'Windows'
@@ -168,19 +168,46 @@ jobs:
         run: cp scripts/install.sh dist/install.sh
 
       - name: List release packages
-        run: find dist -maxdepth 1 -type f -print
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG//[^A-Za-z0-9._-]/-}"
+          expected=(
+            "index-translate-proxy-windows-x64-$version.zip"
+            "index-translate-proxy-macos-x64"
+            "index-translate-proxy-macos-x64-$version.tar.gz"
+            "index-translate-proxy-macos-arm64"
+            "index-translate-proxy-macos-arm64-$version.tar.gz"
+            "index-translate-proxy-linux-x64"
+            "index-translate-proxy-linux-x64-$version.tar.gz"
+            "index-translate-proxy-linux-arm64"
+            "index-translate-proxy-linux-arm64-$version.tar.gz"
+            install.sh
+          )
+          for name in "${expected[@]}"; do
+            test -s "dist/$name"
+          done
+          count=$(find dist -maxdepth 1 -type f | wc -l)
+          test "$count" -eq "${#expected[@]}"
+          find dist -maxdepth 1 -type f -printf '%f\n' | sort
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > release-notes.md <<'EOF'
-          本次为一次小更新，新增 macOS 与 Linux 的单文件 TUI 程序和一行安装命令。
+          本次小更新新增 macOS 与 Linux 的原生 TUI 程序和一行安装命令。
 
-          Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 与 Linux ARM64 均提供独立下载包。Linux ARM64 使用 glibc 构建。
+          Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 均提供下载包。Linux 版本基于 Ubuntu 24.04 构建，需要兼容的 glibc 环境。
 
-          macOS 和 Linux 用户可以下载对应架构的单文件直接启动，也可以运行安装脚本将程序放入用户目录并立即打开 TUI。
+          macOS 和 Linux 用户可以下载对应架构的单文件，执行 chmod +x 后从终端启动。也可以使用以下命令安装并打开 TUI。
 
-          已完成的中文 TUI、后台代理、登录自启动和 OpenAI 兼容接口继续可用。
+          ```bash
+          curl -fsSL https://github.com/zzhlunark/bili-translate-proxy/releases/latest/download/install.sh | sh
+          ```
+
+          Windows 继续提供 ZIP 便携包。中文 TUI、后台代理、登录自启动和 OpenAI 兼容接口继续可用。
           EOF
-          gh release create "${{ github.ref_name }}" dist/* --title "v0.2.1 · 多平台单文件与一键安装" --notes-file release-notes.md
+          gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }} · 多平台单文件与一键安装" --notes-file release-notes.md

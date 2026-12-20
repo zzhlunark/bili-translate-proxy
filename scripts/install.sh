@@ -56,7 +56,7 @@ trap - EXIT HUP INT TERM
 
 printf 'Installed to %s\n' "$install_path"
 printf 'The executable is ready for login startup from this location.\n'
-if [ -r /dev/tty ]; then
+if [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
     exec "$install_path" "$@" </dev/tty
 fi
 
