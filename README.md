@@ -1,5 +1,6 @@
 # Bilibili Index-Translate 本地代理
 
+# ！！！注：该项目只用于在本地添加代理，将 index-translate 的公网接口接入本地浏览器的第三方插件，index-translate提供有公开的接口，但在第三方插件中不可用，项目仅为解决此问题。
 把 Bilibili 免费的 [Index-Translate API](https://index-translate.bilibili.com/) 包装为 OpenAI 兼容服务，供陪读蛙、沉浸式翻译和其他兼容客户端调用。
 
 项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。版本标签会通过 GitHub Actions 构建 Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 便携包。
