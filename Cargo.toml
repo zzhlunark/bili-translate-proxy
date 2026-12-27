@@ -1,6 +1,6 @@
 [package]
 name = "index-translate-proxy"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Native local OpenAI-compatible proxy for Bilibili Index-Translate"
 license = "MIT"
@@ -21,7 +21,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "s
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli", "deflate"] }
 ratatui = "0.29"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = "1.44", features = ["macros", "rt", "net", "signal", "sync", "time", "fs", "io-util", "process"] }
 toml = "0.8"
 tracing = "0.1"

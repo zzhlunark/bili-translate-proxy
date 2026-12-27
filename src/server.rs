@@ -98,6 +98,7 @@ impl Drop for BufferReservation {
 const CORS_ORIGIN: HeaderName = HeaderName::from_static("access-control-allow-origin");
 const CORS_METHODS: HeaderName = HeaderName::from_static("access-control-allow-methods");
 const CORS_HEADERS: HeaderName = HeaderName::from_static("access-control-allow-headers");
+const JSON_NODE_ESTIMATE_BYTES: usize = 384;
 
 #[derive(Clone)]
 struct AppState {
@@ -313,7 +314,8 @@ async fn handle_post(
     let mut payload = if body_bytes.is_empty() {
         json!({})
     } else {
-        let node_estimate = json_node_estimate(&body_bytes).saturating_mul(96);
+        let node_estimate =
+            json_node_estimate(&body_bytes).saturating_mul(JSON_NODE_ESTIMATE_BYTES);
         if !request_reservation.try_grow_to(
             body_bytes
                 .len()
@@ -772,6 +774,12 @@ async fn aggregate_chat_stream(
         let Some(item) = item else { break };
         let bytes = match item {
             Ok(bytes) => bytes,
+            Err(error) if error.is_timeout() => {
+                return add_cors(error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream SSE request timeout",
+                ))
+            }
             Err(error) => {
                 return add_cors(error_response(StatusCode::BAD_GATEWAY, &error.to_string()))
             }
@@ -792,7 +800,7 @@ async fn aggregate_chat_stream(
                     estimated_json_nodes.saturating_add(json_node_estimate(event.as_bytes()));
                 let estimated_buffers = received_bytes
                     .saturating_mul(6)
-                    .saturating_add(estimated_json_nodes.saturating_mul(96));
+                    .saturating_add(estimated_json_nodes.saturating_mul(JSON_NODE_ESTIMATE_BYTES));
                 if !reservation.try_grow_to(estimated_buffers) {
                     return add_cors(retry_later("proxy aggregate memory budget is full"));
                 }
@@ -810,7 +818,7 @@ async fn aggregate_chat_stream(
                 estimated_json_nodes.saturating_add(json_node_estimate(event.as_bytes()));
             let estimated_buffers = received_bytes
                 .saturating_mul(6)
-                .saturating_add(estimated_json_nodes.saturating_mul(96));
+                .saturating_add(estimated_json_nodes.saturating_mul(JSON_NODE_ESTIMATE_BYTES));
             if !reservation.try_grow_to(estimated_buffers) {
                 return add_cors(retry_later("proxy aggregate memory budget is full"));
             }
@@ -1011,7 +1019,7 @@ impl ChatAccumulator {
                     });
                     for tool_call in tool_calls {
                         if let Some(tool_call) = tool_call.as_object_mut() {
-                            tool_call.remove("index");
+                            tool_call.shift_remove("index");
                         }
                     }
                 }
@@ -1305,10 +1313,350 @@ fn unix_time() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{json_node_estimate, BudgetedJsonWriter, BufferBudget, ChatAccumulator, SseParser};
+    use super::{
+        dispatch, json_node_estimate, AppConfig, AppState, BudgetedJsonWriter, BufferBudget,
+        ChatAccumulator, SseParser, Upstream,
+    };
+    use crate::config::ProxyMode;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
     use serde_json::{json, Value};
     use std::io::Write;
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    enum MockReply {
+        Fixed {
+            content_type: &'static str,
+            body: &'static [u8],
+        },
+        Idle(Duration),
+        RepeatingDelta {
+            interval: Duration,
+            chunks: usize,
+            send_done: bool,
+        },
+    }
+
+    async fn start_mock_upstream(reply: MockReply) -> (String, oneshot::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_sender, request_receiver) = oneshot::channel();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request_body = read_request_body(&mut stream).await;
+            let _ = request_sender.send(request_body);
+
+            match reply {
+                MockReply::Fixed { content_type, body } => {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                    );
+                    stream.write_all(headers.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                }
+                MockReply::Idle(duration) => {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(duration).await;
+                }
+                MockReply::RepeatingDelta {
+                    interval,
+                    chunks,
+                    send_done,
+                } => {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let event = br#"{"choices":[{"index":0,"delta":{"content":"repeat."}}]}"#;
+                    for _ in 0..chunks {
+                        let mut chunk = b"data: ".to_vec();
+                        chunk.extend_from_slice(event);
+                        chunk.extend_from_slice(b"\n\n");
+                        let header = format!("{:X}\r\n", chunk.len());
+                        if stream.write_all(header.as_bytes()).await.is_err()
+                            || stream.write_all(&chunk).await.is_err()
+                            || stream.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(interval).await;
+                    }
+                    if send_done {
+                        let chunk = b"data: [DONE]\n\n";
+                        let header = format!("{:X}\r\n", chunk.len());
+                        if stream.write_all(header.as_bytes()).await.is_ok()
+                            && stream.write_all(chunk).await.is_ok()
+                        {
+                            let _ = stream.write_all(b"\r\n").await;
+                        }
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                }
+            }
+        });
+
+        (format!("http://{address}/v1"), request_receiver)
+    }
+
+    async fn read_request_body(stream: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let length = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(
+                length, 0,
+                "mock upstream received an incomplete HTTP request"
+            );
+            request.extend_from_slice(&chunk[..length]);
+
+            let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]);
+            let body_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("reqwest JSON request has a content length");
+            let body_start = headers_end + 4;
+            if request.len() >= body_start + body_length {
+                return request[body_start..body_start + body_length].to_vec();
+            }
+        }
+    }
+
+    fn test_state(
+        api_base: String,
+        upstream_timeout_secs: u64,
+        stream_idle_timeout_secs: u64,
+    ) -> AppState {
+        let config = Arc::new(AppConfig {
+            api_base,
+            proxy_mode: ProxyMode::DirectOnly,
+            max_inflight: 1,
+            max_aggregate_requests: 1,
+            max_buffer_memory_bytes: 1024 * 1024,
+            upstream_timeout_secs,
+            stream_idle_timeout_secs,
+            ..AppConfig::default()
+        });
+        AppState {
+            inflight: Arc::new(tokio::sync::Semaphore::new(config.max_inflight)),
+            aggregate_slots: Arc::new(tokio::sync::Semaphore::new(config.max_aggregate_requests)),
+            aggregate_budget: Arc::new(BufferBudget::new(config.max_buffer_memory_bytes)),
+            upstream: Upstream::new(config.clone()).unwrap(),
+            config,
+        }
+    }
+
+    async fn dispatch_post(
+        state: AppState,
+        route: &str,
+        body: &'static str,
+    ) -> axum::response::Response<Body> {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("http://localhost/v1{route}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        dispatch(axum::extract::State(state), request).await
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_chat_request_key_order_through_upstream_http() {
+        let (api_base, captured_body) = start_mock_upstream(MockReply::Fixed {
+            content_type: "text/event-stream",
+            body: b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        })
+        .await;
+        let state = test_state(api_base, 10, 2);
+        let request = r#"{"model":"m","messages":[{"content":"translate","role":"user","metadata":{"z":1,"a":2}}],"response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"stream":false,"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":true}}"#;
+        let response = dispatch_post(state, "/chat/completions", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response_body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "ok");
+
+        let captured = String::from_utf8(captured_body.await.unwrap()).unwrap();
+        assert_eq!(
+            captured,
+            r#"{"model":"m","messages":[{"content":"translate","role":"user","metadata":{"z":1,"a":2}}],"response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"stream":true,"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":false}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_preserves_existing_responses_and_completions_fields() {
+        for (route, request) in [
+            (
+                "/responses",
+                r#"{"model":"m","input":"translate","response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":true}}"#,
+            ),
+            (
+                "/completions",
+                r#"{"model":"m","prompt":"translate","response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":true}}"#,
+            ),
+        ] {
+            let (api_base, captured_body) = start_mock_upstream(MockReply::Fixed {
+                content_type: "application/json",
+                body: br#"{"ok":true}"#,
+            })
+            .await;
+            let response = dispatch_post(test_state(api_base, 10, 2), route, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            assert_eq!(
+                &to_bytes(response.into_body(), 1024).await.unwrap()[..],
+                br#"{"ok":true}"#
+            );
+
+            let captured = String::from_utf8(captured_body.await.unwrap()).unwrap();
+            let expected = match route {
+                "/responses" => {
+                    r#"{"model":"m","input":"translate","response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":false},"messages":[{"role":"user","content":"translate"}]}"#
+                }
+                "/completions" => {
+                    r#"{"model":"m","prompt":"translate","response_format":{"json_schema":{"schema":{"properties":{"line":{"type":"string"},"position":{"type":"integer"}},"type":"object"},"name":"translations","strict":true},"type":"json_schema"},"temperature":0,"chat_template_kwargs":{"custom_option":1,"enable_thinking":false},"messages":[{"role":"user","content":"translate"}]}"#
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(captured, expected, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_appends_default_request_fields_after_existing_fields() {
+        let (api_base, captured_body) = start_mock_upstream(MockReply::Fixed {
+            content_type: "text/event-stream",
+            body: b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        })
+        .await;
+        let request = r#"{"messages":[{"role":"user","content":"translate"}],"stream":false}"#;
+        let response =
+            dispatch_post(test_state(api_base, 10, 2), "/chat/completions", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 1024).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(captured_body.await.unwrap()).unwrap(),
+            r#"{"messages":[{"role":"user","content":"translate"}],"stream":true,"model":"Index-Translate-35B-A3B","temperature":0.0,"chat_template_kwargs":{"enable_thinking":false}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregation_returns_504_after_an_idle_upstream_and_releases_resources() {
+        let (api_base, captured_body) =
+            start_mock_upstream(MockReply::Idle(Duration::from_secs(2))).await;
+        let state = test_state(api_base, 10, 1);
+        let inflight = state.inflight.clone();
+        let aggregate_slots = state.aggregate_slots.clone();
+        let aggregate_budget = state.aggregate_budget.clone();
+
+        let response = dispatch_post(
+            state,
+            "/chat/completions",
+            r#"{"model":"m","messages":[{"role":"user","content":"translate"}],"stream":false}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream SSE idle timeout"));
+        let _ = captured_body.await.unwrap();
+        assert_eq!(inflight.available_permits(), 1);
+        assert_eq!(aggregate_slots.available_permits(), 1);
+        assert_eq!(
+            aggregate_budget
+                .used
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregation_returns_504_for_a_slow_repeating_upstream_and_releases_resources() {
+        let (api_base, captured_body) = start_mock_upstream(MockReply::RepeatingDelta {
+            interval: Duration::from_millis(100),
+            chunks: 30,
+            send_done: false,
+        })
+        .await;
+        let state = test_state(api_base, 1, 3);
+        let inflight = state.inflight.clone();
+        let aggregate_slots = state.aggregate_slots.clone();
+        let aggregate_budget = state.aggregate_budget.clone();
+
+        let response = dispatch_post(
+            state,
+            "/chat/completions",
+            r#"{"model":"m","messages":[{"role":"user","content":"translate"}],"stream":false}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream SSE request timeout"));
+        let _ = captured_body.await.unwrap();
+        assert_eq!(inflight.available_permits(), 1);
+        assert_eq!(aggregate_slots.available_permits(), 1);
+        assert_eq!(
+            aggregate_budget
+                .used
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregation_keeps_repeated_delta_text_until_done() {
+        let (api_base, captured_body) = start_mock_upstream(MockReply::RepeatingDelta {
+            interval: Duration::from_millis(5),
+            chunks: 3,
+            send_done: true,
+        })
+        .await;
+        let state = test_state(api_base, 10, 2);
+        let inflight = state.inflight.clone();
+        let aggregate_slots = state.aggregate_slots.clone();
+        let aggregate_budget = state.aggregate_budget.clone();
+
+        let response = dispatch_post(
+            state,
+            "/chat/completions",
+            r#"{"model":"m","messages":[{"role":"user","content":"translate"}],"stream":false}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value["choices"][0]["message"]["content"],
+            "repeat.repeat.repeat."
+        );
+        let _ = captured_body.await.unwrap();
+        assert_eq!(inflight.available_permits(), 1);
+        assert_eq!(aggregate_slots.available_permits(), 1);
+        assert_eq!(
+            aggregate_budget
+                .used
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
 
     #[test]
     fn sse_parser_accepts_every_byte_boundary() {

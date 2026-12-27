@@ -162,6 +162,8 @@ max_buffer_memory_bytes = 201326592
 
 原生实现只把标准化后的 JSON 请求体发送到上游，不透传客户端提供的请求头。响应只复制表中列出的头。
 
+转发请求时保留客户端 JSON 字段及嵌套对象的顺序，包括 `messages` 和 `response_format` 中的 JSON Schema。覆盖已有字段时保留字段位置，新增默认字段追加到对象末尾。
+
 流式 Chat Completions 会转发上游 SSE 内容。非流式 Chat Completions 会聚合 SSE 事件为一个 JSON 响应。聚合器按 `tool_calls.index` 合并工具调用，并拼接分片的 `function.arguments`。上游工具调用索引用于分片合并，不会出现在最终工具调用对象中。`finish_reason`、`usage` 和 `system_fingerprint` 使用最后一个非空值，`usage` 未提供时结果中的字段为 `null`。缺少或格式错误的工具调用索引会返回上游格式错误。代理不会自动请求上游附带 `usage`。
 
 默认资源限制如下。`max_inflight` 限制同时处理的上游请求数，流式请求会一直占用一个名额直到流结束。`max_connections` 限制同时接受的本地连接数。`max_aggregate_requests` 限制同时执行非流式 Chat Completions SSE 聚合的请求数。`max_response_bytes` 是每个上游响应的读取上限。`max_buffer_memory_bytes` 为缓冲内容设置全局预算。它是针对客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的保守估算，不包括运行时、连接池等固定开销，也不是进程 RSS 的硬上限。
@@ -173,9 +175,11 @@ max_buffer_memory_bytes = 201326592
 | `max_aggregate_requests` | 4 | 同时执行非流式 Chat Completions SSE 聚合的请求数 |
 | `max_request_bytes` | 16 MiB | 单个客户端请求体上限 |
 | `max_response_bytes` | 32 MiB | 单个上游响应上限，流式、错误响应和非流式聚合均受限 |
-| `max_buffer_memory_bytes` | 192 MiB | 客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的估算缓冲预算 |
+| `max_buffer_memory_bytes` | 192 MiB | 客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的估算缓冲预算，包含保留 JSON 字段顺序所需的对象开销余量 |
 
 当聚合并发槽位已满或缓冲预算不足时，新请求会收到 `503 Service Unavailable` 和 `Retry-After: 1`，可稍后重试。单次缓冲响应仍受 `max_response_bytes` 限制。此预算约束明确计入的缓冲数据，不应理解为总内存占用或完整 RSS 上限。
+
+非流式 Chat Completions 聚合在等待上游字节超过 `stream_idle_timeout_secs`（默认 45 秒）时返回 `504` 和 `upstream SSE idle timeout`。聚合期间达到 `upstream_timeout_secs`（默认 180 秒）总请求时限时返回 `504` 和 `upstream SSE request timeout`。
 
 Rust 原生实现启用 rustls 和编译进依赖的 WebPKI 根证书，不依赖操作系统证书存储。证书根集合会随依赖版本更新。
 

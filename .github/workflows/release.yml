@@ -198,16 +198,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > release-notes.md <<'EOF'
-          本次小更新新增 macOS 与 Linux 的原生 TUI 程序和一行安装命令。
+          修复代理重新序列化请求时，将 JSON 字段按字母排序的问题。现在会保留客户端字段及嵌套对象的顺序，改善 Lingarr 等客户端使用 JSON Schema 批量翻译时的上游兼容性。
 
-          Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 均提供下载包。Linux 版本基于 Ubuntu 24.04 构建，需要兼容的 glibc 环境。
+          非流式 SSE 聚合触发上游请求总超时时，返回明确的 504 超时信息。新增回归测试覆盖实际转发顺序、嵌套 Schema、SSE 聚合和超时后的资源释放。
 
-          macOS 和 Linux 用户可以下载对应架构的单文件，执行 chmod +x 后从终端启动。也可以使用以下命令安装并打开 TUI。
+          Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 下载包已同步更新。Linux 版本基于 Ubuntu 24.04 构建，需要兼容的 glibc 环境。
+
+          macOS 和 Linux 可以使用以下命令安装并打开 TUI。
 
           ```bash
           curl -fsSL https://github.com/zzhlunark/bili-translate-proxy/releases/latest/download/install.sh | sh
           ```
 
-          Windows 继续提供 ZIP 便携包。中文 TUI、后台代理、登录自启动和 OpenAI 兼容接口继续可用。
+          修复详情见 [issue #2](https://github.com/zzhlunark/bili-translate-proxy/issues/2)。
           EOF
-          gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }} · 多平台单文件与一键安装" --notes-file release-notes.md
+          gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }} · 修复结构化翻译请求兼容性" --notes-file release-notes.md
