@@ -1,6 +1,7 @@
 # Bilibili Index-Translate 本地代理
 
-# ！！！注：该项目只用于在本地添加代理，将 index-translate 的公网接口接入本地浏览器的第三方插件，index-translate提供有公开的接口，但在第三方插件中不可用，项目仅为解决此问题。
+# 🔥注：该项目只用于在本地添加代理，将 index-translate 的公网接口接入本地浏览器的第三方插件，index-translate提供有公开的接口，但在第三方插件中不可用，项目仅为解决此问题，且官方已有解决的脚本，本项目仅为增强并添加一些功能
+## 感谢 [Index-Translate API](https://index-translate.bilibili.com/) 为大众提供公网接口，如果该项目对您有帮助，也希望您也能支持他们、点个star
 把 Bilibili 免费的 [Index-Translate API](https://index-translate.bilibili.com/) 包装为 OpenAI 兼容服务，供陪读蛙、沉浸式翻译和其他兼容客户端调用。
 
 项目使用 Rust 原生程序运行。仓库根目录的 Windows x64 版本为 `index-translate-proxy.exe`，可直接使用，不需要预装 Python、Rust 或第三方运行库。版本标签会通过 GitHub Actions 构建 Windows x64、macOS Intel、macOS Apple Silicon、Linux x64 和 Linux ARM64 便携包。
@@ -147,41 +148,6 @@ max_buffer_memory_bytes = 201326592
 - `GET /v1/models` 和 `GET /models`，返回可用模型。
 - `GET /`、`GET /healthz` 和 `GET /v1/healthz`，健康检查。
 - `OPTIONS`，CORS 预检。
-
-## 兼容行为与资源边界
-
-| Header | 上游请求处理 | 返回客户端时的处理 |
-|---|---|---|
-| `Content-Type` | 固定为 `application/json` | 若上游提供则转发 |
-| `User-Agent` | 固定为 `Index-Translate-Proxy/2.0` | 不转发 |
-| `Host`、`Content-Length` | 由 HTTP 客户端库根据上游 URL 和序列化后的 JSON 生成 | 不转发 |
-| `Accept-Encoding` / `Content-Encoding` | 压缩协商由 HTTP 客户端库处理 | gzip、Brotli 和 deflate 会自动解压，压缩头不会原样转发 |
-| `Authorization`、`Cookie`、`Referer` | 不从客户端透传 | 不从上游响应透传 |
-| hop-by-hop headers，例如 `Connection`、`Transfer-Encoding`、`Upgrade` | 不从客户端透传 | 不透传 |
-| `Cache-Control`、`Retry-After` | 不透传 | 若上游提供则转发 |
-
-原生实现只把标准化后的 JSON 请求体发送到上游，不透传客户端提供的请求头。响应只复制表中列出的头。
-
-转发请求时保留客户端 JSON 字段及嵌套对象的顺序，包括 `messages` 和 `response_format` 中的 JSON Schema。覆盖已有字段时保留字段位置，新增默认字段追加到对象末尾。
-
-流式 Chat Completions 会转发上游 SSE 内容。非流式 Chat Completions 会聚合 SSE 事件为一个 JSON 响应。聚合器按 `tool_calls.index` 合并工具调用，并拼接分片的 `function.arguments`。上游工具调用索引用于分片合并，不会出现在最终工具调用对象中。`finish_reason`、`usage` 和 `system_fingerprint` 使用最后一个非空值，`usage` 未提供时结果中的字段为 `null`。缺少或格式错误的工具调用索引会返回上游格式错误。代理不会自动请求上游附带 `usage`。
-
-默认资源限制如下。`max_inflight` 限制同时处理的上游请求数，流式请求会一直占用一个名额直到流结束。`max_connections` 限制同时接受的本地连接数。`max_aggregate_requests` 限制同时执行非流式 Chat Completions SSE 聚合的请求数。`max_response_bytes` 是每个上游响应的读取上限。`max_buffer_memory_bytes` 为缓冲内容设置全局预算。它是针对客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的保守估算，不包括运行时、连接池等固定开销，也不是进程 RSS 的硬上限。
-
-| 配置项 | 默认值 | 作用 |
-|---|---:|---|
-| `max_inflight` | 128 | 同时处理的上游请求数 |
-| `max_connections` | 256 | 同时接受的本地 TCP 连接数 |
-| `max_aggregate_requests` | 4 | 同时执行非流式 Chat Completions SSE 聚合的请求数 |
-| `max_request_bytes` | 16 MiB | 单个客户端请求体上限 |
-| `max_response_bytes` | 32 MiB | 单个上游响应上限，流式、错误响应和非流式聚合均受限 |
-| `max_buffer_memory_bytes` | 192 MiB | 客户端请求体、非流式 SSE 聚合和缓冲上游错误响应的估算缓冲预算，包含保留 JSON 字段顺序所需的对象开销余量 |
-
-当聚合并发槽位已满或缓冲预算不足时，新请求会收到 `503 Service Unavailable` 和 `Retry-After: 1`，可稍后重试。单次缓冲响应仍受 `max_response_bytes` 限制。此预算约束明确计入的缓冲数据，不应理解为总内存占用或完整 RSS 上限。
-
-非流式 Chat Completions 聚合在等待上游字节超过 `stream_idle_timeout_secs`（默认 45 秒）时返回 `504` 和 `upstream SSE idle timeout`。聚合期间达到 `upstream_timeout_secs`（默认 180 秒）总请求时限时返回 `504` 和 `upstream SSE request timeout`。
-
-Rust 原生实现启用 rustls 和编译进依赖的 WebPKI 根证书，不依赖操作系统证书存储。证书根集合会随依赖版本更新。
 
 ## 开发验证
 
